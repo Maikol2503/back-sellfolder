@@ -1,0 +1,183 @@
+from dataclasses import dataclass
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid
+import html
+import logging
+import re
+import smtplib
+import ssl
+from typing import Optional
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class EmailDeliveryResult:
+    sent: bool
+    provider: str
+    note: Optional[str] = None
+
+
+def _deliver_smtp_message(msg: EmailMessage) -> None:
+    """Envía un EmailMessage usando SMTP estándar / Gmail (STARTTLS en 587 o SSL en 465)."""
+    host = settings.SMTP_HOST.strip()
+    port = settings.SMTP_PORT
+    user = (settings.SMTP_USER or "").strip()
+    raw_pwd = (settings.SMTP_PASSWORD or "").strip()
+    # En Gmail las contraseñas de aplicación suelen copiarse con espacios ("abcd efgh ijkl mnop")
+    password = re.sub(r"\s+", "", raw_pwd) if "gmail.com" in host.lower() else raw_pwd
+
+    context = ssl.create_default_context()
+    if settings.SMTP_SSL or port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=settings.SMTP_TIMEOUT_SECONDS, context=context) as server:
+            server.login(user, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=settings.SMTP_TIMEOUT_SECONDS) as server:
+            server.ehlo()
+            if settings.SMTP_STARTTLS:
+                server.starttls(context=context)
+                server.ehlo()
+            server.login(user, password)
+            server.send_message(msg)
+
+
+def send_guest_invitation_email(
+    *,
+    to_email: str,
+    guest_name: Optional[str],
+    inviter_name: str,
+    workspace_name: str,
+    action_url: str,
+    already_has_account: bool = False,
+) -> EmailDeliveryResult:
+    """
+    Construye y envía el correo de invitación para que el invitado asigne su contraseña
+    y entre directamente al espacio de trabajo en SellFolder.
+    """
+    clean_guest = (guest_name or "").strip()
+    greeting_plain = f"Hola {clean_guest}," if clean_guest else "Hola,"
+    greeting_html = f"Hola <strong>{html.escape(clean_guest)}</strong>," if clean_guest else "Hola,"
+
+    safe_inviter = html.escape(inviter_name.strip() or "Un propietario")
+    safe_workspace = html.escape(workspace_name.strip() or "SellFolder")
+    safe_url = html.escape(action_url, quote=True)
+
+    if already_has_account:
+        subject = f'Te han invitado al espacio "{workspace_name}" en SellFolder'
+        cta_label = "Entrar al espacio como invitado"
+        intro_plain = (
+            f'{inviter_name} te ha agregado como invitado al espacio de trabajo "{workspace_name}" en SellFolder.\n\n'
+            f"Como ya tienes una cuenta asociada a este correo, puedes acceder directamente pulsando aquí:\n"
+            f"{action_url}\n"
+        )
+        intro_html = (
+            f"{safe_inviter} te ha agregado como <strong>invitado</strong> al espacio de trabajo "
+            f"<strong>{safe_workspace}</strong> en SellFolder.<br><br>"
+            "Como ya tienes una cuenta con este correo, entra directamente con tu contraseña actual."
+        )
+    else:
+        subject = f'Invitación a "{workspace_name}" en SellFolder — Asigna tu contraseña'
+        cta_label = "Asignar mi contraseña y entrar"
+        intro_plain = (
+            f'{inviter_name} te ha invitado a colaborar en el espacio de trabajo "{workspace_name}" en SellFolder.\n\n'
+            f"Haz clic en el siguiente botón para asignar tu contraseña personal y entrar directamente como invitado:\n"
+            f"{action_url}\n"
+        )
+        intro_html = (
+            f"{safe_inviter} te ha invitado a colaborar como <strong>invitado</strong> en el espacio de trabajo "
+            f"<strong>{safe_workspace}</strong> en SellFolder.<br><br>"
+            "Haz clic en el botón de abajo para asignar tu contraseña y entrar directamente a la plataforma:"
+        )
+
+    plain_body = (
+        f"{greeting_plain}\n\n"
+        f"{intro_plain}\n"
+        "Si no esperabas esta invitación, puedes ignorar este mensaje.\n"
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html lang="es">
+  <body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:32px 28px;">
+            <tr>
+              <td style="padding-bottom:20px;">
+                <div style="display:inline-block;width:38px;height:38px;line-height:38px;text-align:center;border-radius:10px;background:#0f172a;color:#ffffff;font-weight:800;font-size:14px;">SF</div>
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:20px;font-weight:700;color:#0f172a;padding-bottom:12px;">
+                Invitación a {safe_workspace}
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:15px;line-height:1.6;color:#334155;padding-bottom:24px;">
+                {greeting_html}<br><br>
+                {intro_html}
+              </td>
+            </tr>
+            <tr>
+              <td style="padding-bottom:26px;">
+                <a href="{safe_url}" style="display:inline-block;background:#0f172a;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:13px 22px;border-radius:10px;">
+                  {html.escape(cta_label)}
+                </a>
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:12px;line-height:1.5;color:#64748b;border-top:1px solid #f1f5f9;padding-top:16px;">
+                Si el botón no se abre en tu gestor de correo, copia y pega esta dirección en tu navegador:<br>
+                <a href="{safe_url}" style="color:#0d9488;word-break:break-all;">{safe_url}</a>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>"""
+
+    sender_email = (settings.SMTP_FROM_EMAIL or settings.SMTP_USER or "noreply@sellfolder.com").strip()
+    sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else "sellfolder.com"
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = formataddr((settings.SMTP_FROM_NAME.strip() or "SellFolder", sender_email))
+    msg["To"] = to_email.strip().lower()
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=sender_domain)
+    msg.set_content(plain_body)
+    msg.add_alternative(html_body, subtype="html")
+
+    if not settings.smtp_configured:
+        if settings.ENVIRONMENT == "development":
+            logger.warning(
+                "Falta SMTP_PASSWORD en .env. Vista previa local de correo para <%s> -> %s",
+                to_email,
+                action_url,
+            )
+        return EmailDeliveryResult(
+            sent=False,
+            provider="unconfigured",
+            note=(
+                "Invitación guardada. Añade la contraseña del correo noreply@sellfolder.com "
+                "en SMTP_PASSWORD dentro de back/.env para que los correos salgan automáticamente."
+            ),
+        )
+
+    try:
+        _deliver_smtp_message(msg)
+        return EmailDeliveryResult(sent=True, provider="smtp", note=None)
+    except Exception as exc:
+        logger.error("Error enviando correo SMTP de invitación a %s: %s", to_email, exc)
+        return EmailDeliveryResult(
+            sent=False,
+            provider="smtp",
+            note=(
+                "La invitación quedó registrada, pero falló el envío SMTP. "
+                "Verifica SMTP_USER y tu contraseña de aplicación en back/.env y pulsa 'Reenviar correo'."
+            ),
+        )

@@ -1,0 +1,42 @@
+from datetime import datetime
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict
+
+NotificationEventType = Literal["GARMENT_SOLD", "GARMENT_DELETED"]
+
+
+class NotificationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    garment_id: Optional[str] = None
+    event_type: str
+    title: str
+    message: str
+    garment_code: Optional[str] = None
+    garment_name: Optional[str] = None
+    group_number: Optional[int] = None
+    actor_name: Optional[str] = None
+    cover_photo_id: Optional[str] = None
+    thumbnail_data_url: Optional[str] = None
+    is_read: bool
+    read_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class NotificationListResponse(BaseModel):
+    items: list[NotificationRead]
+    total: int
+    unread_count: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class UnreadCountResponse(BaseModel):
+    unread_count: int
+
+
+class MarkAllReadResponse(BaseModel):
+    marked_count: int

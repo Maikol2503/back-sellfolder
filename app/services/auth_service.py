@@ -1,0 +1,828 @@
+from datetime import datetime, timedelta, timezone
+import secrets
+from typing import Optional
+
+from fastapi import HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.api.deps import AuthContext
+from app.core.config import settings
+from app.core.security import (
+    DUMMY_PASSWORD_HASH,
+    create_access_token,
+    ensure_utc,
+    generate_opaque_token,
+    hash_password,
+    hash_token,
+    needs_password_rehash,
+    verify_password,
+)
+from app.models.tenant import Tenant
+from app.models.tenant_member import TenantMember
+from app.models.user import User
+from app.repositories.audit_repository import AuditRepository
+from app.repositories.invitation_repository import InvitationRepository
+from app.repositories.refresh_token_repository import RefreshTokenRepository
+from app.repositories.tenant_repository import TenantRepository
+from app.repositories.user_repository import UserRepository
+from app.schemas.auth import (
+    AuthResponse,
+    CreateStoreRequest,
+    EmailLookupResponse,
+    GoogleAuthRequest,
+    GoogleAuthResponse,
+    LoginRequest,
+    MembershipSummaryRead,
+    MeResponse,
+    PermissionsRead,
+    RegisterOwnerRequest,
+    TenantRead,
+    TokenPairRead,
+    UserRead,
+)
+from app.services.google_oauth_service import verify_google_oauth_payload
+
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+ACCOUNT_LOCKOUT_MINUTES = 15
+
+
+class AuthService:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+        self.users = UserRepository(db)
+        self.tenants = TenantRepository(db)
+        self.invitations = InvitationRepository(db)
+        self.refresh_tokens = RefreshTokenRepository(db)
+        self.audit = AuditRepository(db)
+
+    def _issue_tokens(
+        self,
+        user: User,
+        tenant: Tenant,
+        ip_address: Optional[str],
+        user_agent: Optional[str],
+    ) -> TokenPairRead:
+        access_token, expires_in = create_access_token(
+            user_id=user.id,
+            tenant_id=tenant.id,
+        )
+        raw_refresh, refresh_hash = generate_opaque_token()
+        refresh_expires_at = datetime.now(timezone.utc) + timedelta(
+            days=settings.REFRESH_TOKEN_EXPIRE_DAYS
+        )
+
+        self.refresh_tokens.create(
+            user_id=user.id,
+            tenant_id=tenant.id,
+            token_hash=refresh_hash,
+            expires_at=refresh_expires_at,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+
+        return TokenPairRead(
+            access_token=access_token,
+            refresh_token=raw_refresh,
+            expires_in=expires_in,
+        )
+
+    def _list_store_summaries(self, user_id: str) -> list[MembershipSummaryRead]:
+        memberships = self.tenants.list_active_memberships_for_user(user_id)
+        return [
+            MembershipSummaryRead(
+                tenant=TenantRead.model_validate(m.tenant),
+                permissions=PermissionsRead.model_validate(m),
+            )
+            for m in memberships
+            if m.tenant is not None
+        ]
+
+    def _build_auth_response(
+        self,
+        tokens: TokenPairRead,
+        user: User,
+        tenant: Tenant,
+        membership: TenantMember,
+    ) -> AuthResponse:
+        return AuthResponse(
+            tokens=tokens,
+            user=UserRead.model_validate(user),
+            active_tenant=TenantRead.model_validate(tenant),
+            permissions=PermissionsRead.model_validate(membership),
+            available_stores=self._list_store_summaries(user.id),
+        )
+
+    def lookup_email_flow(self, raw_email: str) -> EmailLookupResponse:
+        """
+        Flujo Email-First estilo Notion / Linear / Shopify:
+        1) Si el correo ya tiene cuenta -> pide únicamente contraseña ('login').
+        2) Si no tiene cuenta pero tiene invitación activa por correo -> muestra invitación ('invited').
+        3) Si es correo nuevo sin invitación -> muestra creación de cuenta y tienda ('register').
+        """
+        now = datetime.now(timezone.utc)
+        normalized = raw_email.strip().lower()
+
+        existing = self.users.get_by_email(normalized)
+        if existing is not None:
+            return EmailLookupResponse(email=normalized, next_step="login")
+
+        pending = self.invitations.list_unrevoked_for_email(normalized)
+        active_invites = [
+            inv
+            for inv in pending
+            if inv.tenant is not None
+            and inv.tenant.is_active
+            and (inv.max_uses is None or inv.max_uses <= 0 or inv.uses_count < inv.max_uses)
+            and (inv.expires_at is None or ensure_utc(inv.expires_at) > now)
+        ]
+        if active_invites:
+            store_names: list[str] = []
+            for inv in active_invites:
+                if inv.tenant.name not in store_names:
+                    store_names.append(inv.tenant.name)
+            suggested = (active_invites[0].label or "").strip() or None
+            return EmailLookupResponse(
+                email=normalized,
+                next_step="invited",
+                invited_store_names=store_names,
+                suggested_name=suggested,
+            )
+
+        return EmailLookupResponse(email=normalized, next_step="register")
+
+    def _claim_pending_email_invitations_for_user(self, user: User, now: datetime) -> None:
+        """Vincula automáticamente invitaciones pendientes por correo al iniciar sesión."""
+        pending = self.invitations.list_unrevoked_for_email(user.email)
+        for inv in pending:
+            if inv.tenant is None or not inv.tenant.is_active:
+                continue
+            if inv.max_uses is not None and inv.max_uses > 0 and inv.uses_count >= inv.max_uses:
+                continue
+            if inv.expires_at is not None and ensure_utc(inv.expires_at) <= now:
+                continue
+
+            existing_member = self.tenants.get_membership_any_status(
+                tenant_id=inv.tenant_id,
+                user_id=user.id,
+            )
+            if existing_member is None:
+                self.tenants.create_member(
+                    tenant_id=inv.tenant_id,
+                    user_id=user.id,
+                    can_view=inv.can_view,
+                    can_take=inv.can_take,
+                    can_delete=inv.can_delete,
+                    can_create=inv.can_create,
+                    can_edit=inv.can_edit,
+                    can_manage_team=inv.can_manage_team,
+                )
+                inv.uses_count += 1
+                inv.accepted_by_user_id = user.id
+                inv.accepted_at = now
+            elif not existing_member.is_active:
+                existing_member.is_active = True
+                existing_member.can_view = inv.can_view
+                existing_member.can_take = inv.can_take
+                existing_member.can_delete = inv.can_delete
+                existing_member.can_create = inv.can_create
+                existing_member.can_edit = inv.can_edit
+                existing_member.can_manage_team = inv.can_manage_team
+                inv.uses_count += 1
+                inv.accepted_by_user_id = user.id
+                inv.accepted_at = now
+
+    def register_owner(
+        self,
+        payload: RegisterOwnerRequest,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> AuthResponse:
+        now = datetime.now(timezone.utc)
+        existing = self.users.get_by_email(payload.email)
+
+        if existing is not None:
+            # Permite que un empleado que ya tenía cuenta con su correo personal cree también
+            # su propia tienda independiente como Dueño demostrando su contraseña actual
+            if existing.locked_until is not None and ensure_utc(existing.locked_until) > now:
+                raise HTTPException(
+                    status_code=status.HTTP_423_LOCKED,
+                    detail="Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intenta en unos minutos.",
+                )
+            if not verify_password(payload.password, existing.password_hash):
+                existing.failed_login_attempts += 1
+                if existing.failed_login_attempts >= MAX_FAILED_LOGIN_ATTEMPTS:
+                    existing.locked_until = now + timedelta(minutes=ACCOUNT_LOCKOUT_MINUTES)
+                    existing.failed_login_attempts = 0
+                self.db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Ya existe una cuenta con este correo. Si quieres crear tu propio espacio "
+                        "con este mismo correo, introduce tu contraseña actual o inicia sesión."
+                    ),
+                )
+            if not existing.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Tu cuenta está desactivada.",
+                )
+            existing.failed_login_attempts = 0
+            existing.locked_until = None
+            existing.last_login_at = now
+            user = existing
+        else:
+            pwd_hash = hash_password(payload.password)
+            user = self.users.create(
+                email=payload.email,
+                password_hash=pwd_hash,
+                full_name=payload.full_name,
+            )
+
+        tenant, membership = self.tenants.create_tenant_with_owner(
+            name=payload.store_name,
+            owner_id=user.id,
+        )
+        tokens = self._issue_tokens(
+            user=user,
+            tenant=tenant,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+
+        self.audit.log(
+            action="REGISTER_OWNER",
+            tenant_id=tenant.id,
+            user_id=user.id,
+            entity_type="tenant",
+            entity_id=tenant.id,
+            details={"store_name": tenant.name},
+            ip_address=ip_address,
+        )
+
+        self.db.commit()
+        return self._build_auth_response(tokens, user, tenant, membership)
+
+    def create_own_store(
+        self,
+        ctx: AuthContext,
+        payload: CreateStoreRequest,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> AuthResponse:
+        """Permite a cualquier usuario autenticado (ej. un empleado) abrir su propia tienda aislada."""
+        tenant, membership = self.tenants.create_tenant_with_owner(
+            name=payload.store_name,
+            owner_id=ctx.user.id,
+        )
+        tokens = self._issue_tokens(
+            user=ctx.user,
+            tenant=tenant,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        self.audit.log(
+            action="CREATE_OWN_STORE",
+            tenant_id=tenant.id,
+            user_id=ctx.user.id,
+            entity_type="tenant",
+            entity_id=tenant.id,
+            details={"store_name": tenant.name},
+            ip_address=ip_address,
+        )
+        self.db.commit()
+        return self._build_auth_response(tokens, ctx.user, tenant, membership)
+
+    def login(
+        self,
+        payload: LoginRequest,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> AuthResponse:
+        now = datetime.now(timezone.utc)
+        user = self.users.get_by_email(payload.email)
+
+        if user is None:
+            # Ejecuta Argon2 contra un hash señuelo para igualar tiempos de respuesta
+            verify_password(payload.password, DUMMY_PASSWORD_HASH)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Correo o contraseña incorrectos.",
+            )
+
+        if user.locked_until is not None and ensure_utc(user.locked_until) > now:
+            self.audit.log(
+                action="LOGIN_BLOCKED_LOCKOUT",
+                user_id=user.id,
+                ip_address=ip_address,
+            )
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED,
+                detail="Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intenta en unos minutos.",
+            )
+
+        if not verify_password(payload.password, user.password_hash):
+            user.failed_login_attempts += 1
+            if user.failed_login_attempts >= MAX_FAILED_LOGIN_ATTEMPTS:
+                user.locked_until = now + timedelta(minutes=ACCOUNT_LOCKOUT_MINUTES)
+                user.failed_login_attempts = 0
+                self.audit.log(
+                    action="ACCOUNT_LOCKED",
+                    user_id=user.id,
+                    details={"lockout_minutes": ACCOUNT_LOCKOUT_MINUTES},
+                    ip_address=ip_address,
+                )
+            else:
+                self.audit.log(
+                    action="LOGIN_FAILED",
+                    user_id=user.id,
+                    details={"attempts": user.failed_login_attempts},
+                    ip_address=ip_address,
+                )
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Correo o contraseña incorrectos.",
+            )
+
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tu cuenta está desactivada.",
+            )
+
+        # Si los parámetros de Argon2 se actualizan en el futuro, re-hashea de forma transparente
+        if needs_password_rehash(user.password_hash):
+            user.password_hash = hash_password(payload.password)
+
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        user.last_login_at = now
+
+        self._claim_pending_email_invitations_for_user(user, now)
+        memberships = self.tenants.list_active_memberships_for_user(user.id)
+        if not memberships:
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="No perteneces a ningún espacio activo.",
+            )
+
+        selected_membership: Optional[TenantMember] = None
+        if payload.tenant_id:
+            selected_membership = next(
+                (m for m in memberships if m.tenant_id == payload.tenant_id),
+                None,
+            )
+            if selected_membership is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes acceso al espacio solicitado.",
+                )
+        else:
+            selected_membership = memberships[0]
+
+        tenant = selected_membership.tenant
+        tokens = self._issue_tokens(
+            user=user,
+            tenant=tenant,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+
+        self.audit.log(
+            action="LOGIN_SUCCESS",
+            tenant_id=tenant.id,
+            user_id=user.id,
+            ip_address=ip_address,
+        )
+
+        self.db.commit()
+        return self._build_auth_response(tokens, user, tenant, selected_membership)
+
+    def refresh_session(
+        self,
+        raw_refresh_token: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> AuthResponse:
+        now = datetime.now(timezone.utc)
+        incoming_hash = hash_token(raw_refresh_token)
+        stored = self.refresh_tokens.get_by_hash(incoming_hash)
+
+        if stored is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token inválido.",
+            )
+
+        if stored.revoked_at is not None:
+            # Si ya había sido rotado por otro token, alguien está intentando reutilizar un token viejo (posible robo)
+            if stored.replaced_by_token_hash is not None:
+                self.refresh_tokens.revoke_all_for_user(stored.user_id)
+                self.audit.log(
+                    action="TOKEN_REUSE_DETECTED",
+                    tenant_id=stored.tenant_id,
+                    user_id=stored.user_id,
+                    ip_address=ip_address,
+                )
+                self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="La sesión fue revocada. Inicia sesión nuevamente.",
+            )
+
+        if ensure_utc(stored.expires_at) <= now:
+            stored.revoked_at = now
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="La sesión ha expirado. Inicia sesión nuevamente.",
+            )
+
+        user = self.users.get_by_id(stored.user_id)
+        if user is None or not user.is_active:
+            stored.revoked_at = now
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Usuario inactivo.",
+            )
+
+        membership = self.tenants.get_active_membership(
+            tenant_id=stored.tenant_id,
+            user_id=user.id,
+        )
+        if membership is None or membership.tenant is None or not membership.tenant.is_active:
+            stored.revoked_at = now
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tu acceso a este espacio ya no está activo.",
+            )
+
+        # Rotación atómica del Refresh Token
+        access_token, expires_in = create_access_token(
+            user_id=user.id,
+            tenant_id=membership.tenant.id,
+        )
+        new_raw_refresh, new_refresh_hash = generate_opaque_token()
+        new_expires_at = now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+
+        stored.revoked_at = now
+        stored.replaced_by_token_hash = new_refresh_hash
+
+        self.refresh_tokens.create(
+            user_id=user.id,
+            tenant_id=membership.tenant.id,
+            token_hash=new_refresh_hash,
+            expires_at=new_expires_at,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+
+        self.db.commit()
+
+        tokens = TokenPairRead(
+            access_token=access_token,
+            refresh_token=new_raw_refresh,
+            expires_in=expires_in,
+        )
+        return self._build_auth_response(tokens, user, membership.tenant, membership)
+
+    def logout(self, raw_refresh_token: str, ip_address: Optional[str] = None) -> None:
+        incoming_hash = hash_token(raw_refresh_token)
+        stored = self.refresh_tokens.get_by_hash(incoming_hash)
+        if stored is not None and stored.revoked_at is None:
+            stored.revoked_at = datetime.now(timezone.utc)
+            self.audit.log(
+                action="LOGOUT",
+                tenant_id=stored.tenant_id,
+                user_id=stored.user_id,
+                ip_address=ip_address,
+            )
+            self.db.commit()
+
+    def logout_all(self, ctx: AuthContext, ip_address: Optional[str] = None) -> None:
+        self.refresh_tokens.revoke_all_for_user(ctx.user.id)
+        self.audit.log(
+            action="LOGOUT_ALL_DEVICES",
+            tenant_id=ctx.tenant.id,
+            user_id=ctx.user.id,
+            ip_address=ip_address,
+        )
+        self.db.commit()
+
+    def switch_tenant(
+        self,
+        ctx: AuthContext,
+        target_tenant_id: str,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> AuthResponse:
+        membership = self.tenants.get_active_membership(
+            tenant_id=target_tenant_id,
+            user_id=ctx.user.id,
+        )
+        if membership is None or membership.tenant is None or not membership.tenant.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="No perteneces al espacio solicitado.",
+            )
+
+        tokens = self._issue_tokens(
+            user=ctx.user,
+            tenant=membership.tenant,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        self.audit.log(
+            action="SWITCH_TENANT",
+            tenant_id=membership.tenant.id,
+            user_id=ctx.user.id,
+            ip_address=ip_address,
+        )
+        self.db.commit()
+        return self._build_auth_response(tokens, ctx.user, membership.tenant, membership)
+
+    def get_me(self, ctx: AuthContext) -> MeResponse:
+        return MeResponse(
+            user=UserRead.model_validate(ctx.user),
+            active_tenant=TenantRead.model_validate(ctx.tenant),
+            permissions=PermissionsRead.model_validate(ctx.membership),
+            available_stores=self._list_store_summaries(ctx.user.id),
+        )
+
+    def authenticate_with_google(
+        self,
+        payload: GoogleAuthRequest,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> GoogleAuthResponse:
+        """
+        Inicio de sesión y registro unificado con Google OAuth2:
+        - Si el correo ya existe -> inicia sesión (y reclama invitaciones pendientes).
+        - Si es correo nuevo con invitación activa -> crea usuario y entra directo como Invitado en 1 clic.
+        - Si es correo nuevo sin invitación -> solicita el nombre del espacio ('needs_workspace') y lo crea como Propietario.
+        """
+        profile = verify_google_oauth_payload(
+            access_token=payload.access_token,
+            id_token=payload.id_token,
+        )
+        now = datetime.now(timezone.utc)
+
+        cleaned_store = (payload.store_name or "").strip()
+        if payload.store_name is not None and 0 < len(cleaned_store) < 2:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El nombre del espacio debe tener al menos 2 caracteres.",
+            )
+
+        inv = None
+        if payload.invite_token and payload.invite_token.strip():
+            inv = self.invitations.get_by_hash(hash_token(payload.invite_token.strip()))
+            if inv is None or inv.tenant is None or not inv.tenant.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="La invitación no es válida.",
+                )
+            if inv.revoked_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE,
+                    detail="Esta invitación fue cancelada por el propietario del espacio.",
+                )
+            if inv.max_uses is not None and inv.max_uses > 0 and inv.uses_count >= inv.max_uses:
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE,
+                    detail="Esta invitación ya fue aceptada. Inicia sesión normalmente.",
+                )
+            if inv.expires_at is not None and ensure_utc(inv.expires_at) <= now:
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE,
+                    detail="Esta invitación ha caducado.",
+                )
+            if inv.invited_email and inv.invited_email != profile.email:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Esta invitación fue enviada a {inv.invited_email}. Selecciona esa cuenta de Google.",
+                )
+
+        user = self.users.get_by_email(profile.email)
+        if user is not None:
+            if user.locked_until is not None and ensure_utc(user.locked_until) > now:
+                raise HTTPException(
+                    status_code=status.HTTP_423_LOCKED,
+                    detail="Cuenta bloqueada temporalmente por seguridad. Intenta en unos minutos.",
+                )
+            if not user.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Tu cuenta está desactivada.",
+                )
+            user.failed_login_attempts = 0
+            user.locked_until = None
+            user.last_login_at = now
+
+        # Caso A: Invitación directa desde enlace de correo (/invite/:token)
+        if inv is not None:
+            if user is None:
+                guest_name = profile.full_name or (inv.label or "").strip() or profile.email.split("@")[0]
+                user = self.users.create(
+                    email=profile.email,
+                    password_hash=hash_password(secrets.token_urlsafe(48)),
+                    full_name=guest_name[:120],
+                )
+                user.last_login_at = now
+
+            existing_member = self.tenants.get_membership_any_status(inv.tenant_id, user.id)
+            if existing_member is None:
+                membership = self.tenants.create_member(
+                    tenant_id=inv.tenant_id,
+                    user_id=user.id,
+                    can_view=inv.can_view,
+                    can_take=inv.can_take,
+                    can_delete=inv.can_delete,
+                    can_create=inv.can_create,
+                    can_edit=inv.can_edit,
+                    can_manage_team=inv.can_manage_team,
+                )
+                inv.uses_count += 1
+                inv.accepted_by_user_id = user.id
+                inv.accepted_at = now
+            elif not existing_member.is_active:
+                existing_member.is_active = True
+                existing_member.can_view = inv.can_view
+                existing_member.can_take = inv.can_take
+                existing_member.can_delete = inv.can_delete
+                existing_member.can_create = inv.can_create
+                existing_member.can_edit = inv.can_edit
+                existing_member.can_manage_team = inv.can_manage_team
+                inv.uses_count += 1
+                inv.accepted_by_user_id = user.id
+                inv.accepted_at = now
+                membership = existing_member
+            else:
+                membership = existing_member
+
+            self._claim_pending_email_invitations_for_user(user, now)
+            tokens = self._issue_tokens(
+                user=user,
+                tenant=inv.tenant,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            self.audit.log(
+                action="INVITATION_ACCEPTED_GOOGLE",
+                tenant_id=inv.tenant_id,
+                user_id=user.id,
+                entity_type="invitation",
+                entity_id=inv.id,
+                ip_address=ip_address,
+            )
+            self.db.commit()
+            return GoogleAuthResponse(
+                status="authenticated",
+                auth=self._build_auth_response(tokens, user, inv.tenant, membership),
+            )
+
+        # Caso B: Usuario ya registrado en SellFolder
+        if user is not None:
+            self._claim_pending_email_invitations_for_user(user, now)
+            memberships = self.tenants.list_active_memberships_for_user(user.id)
+            if memberships:
+                selected = memberships[0]
+                tokens = self._issue_tokens(
+                    user=user,
+                    tenant=selected.tenant,
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                )
+                self.audit.log(
+                    action="GOOGLE_LOGIN_SUCCESS",
+                    tenant_id=selected.tenant.id,
+                    user_id=user.id,
+                    ip_address=ip_address,
+                )
+                self.db.commit()
+                return GoogleAuthResponse(
+                    status="authenticated",
+                    auth=self._build_auth_response(tokens, user, selected.tenant, selected),
+                )
+
+            if len(cleaned_store) >= 2:
+                tenant, membership = self.tenants.create_tenant_with_owner(
+                    name=cleaned_store,
+                    owner_id=user.id,
+                )
+                tokens = self._issue_tokens(
+                    user=user,
+                    tenant=tenant,
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                )
+                self.audit.log(
+                    action="GOOGLE_REGISTER_OWNER",
+                    tenant_id=tenant.id,
+                    user_id=user.id,
+                    entity_type="tenant",
+                    entity_id=tenant.id,
+                    details={"store_name": tenant.name},
+                    ip_address=ip_address,
+                )
+                self.db.commit()
+                return GoogleAuthResponse(
+                    status="authenticated",
+                    auth=self._build_auth_response(tokens, user, tenant, membership),
+                )
+
+            suggested_name = user.full_name.strip()[:80] or None
+            return GoogleAuthResponse(
+                status="needs_workspace",
+                google_email=profile.email,
+                google_name=user.full_name,
+                suggested_store_name=suggested_name,
+            )
+
+        # Caso C: Correo nuevo en SellFolder -> comprobar si tiene invitación pendiente por correo
+        pending = self.invitations.list_unrevoked_for_email(profile.email)
+        active_invites = [
+            i
+            for i in pending
+            if i.tenant is not None
+            and i.tenant.is_active
+            and (i.max_uses is None or i.max_uses <= 0 or i.uses_count < i.max_uses)
+            and (i.expires_at is None or ensure_utc(i.expires_at) > now)
+        ]
+        if active_invites and len(cleaned_store) < 2:
+            guest_name = (
+                profile.full_name
+                or (active_invites[0].label or "").strip()
+                or profile.email.split("@")[0]
+            )
+            user = self.users.create(
+                email=profile.email,
+                password_hash=hash_password(secrets.token_urlsafe(48)),
+                full_name=guest_name[:120],
+            )
+            user.last_login_at = now
+            self._claim_pending_email_invitations_for_user(user, now)
+            memberships = self.tenants.list_active_memberships_for_user(user.id)
+            selected = memberships[0]
+            tokens = self._issue_tokens(
+                user=user,
+                tenant=selected.tenant,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            self.audit.log(
+                action="INVITATION_ACCEPTED_GOOGLE",
+                tenant_id=selected.tenant.id,
+                user_id=user.id,
+                ip_address=ip_address,
+            )
+            self.db.commit()
+            return GoogleAuthResponse(
+                status="authenticated",
+                auth=self._build_auth_response(tokens, user, selected.tenant, selected),
+            )
+
+        if len(cleaned_store) >= 2:
+            user = self.users.create(
+                email=profile.email,
+                password_hash=hash_password(secrets.token_urlsafe(48)),
+                full_name=profile.full_name[:120],
+            )
+            user.last_login_at = now
+            self._claim_pending_email_invitations_for_user(user, now)
+            tenant, membership = self.tenants.create_tenant_with_owner(
+                name=cleaned_store,
+                owner_id=user.id,
+            )
+            tokens = self._issue_tokens(
+                user=user,
+                tenant=tenant,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            self.audit.log(
+                action="GOOGLE_REGISTER_OWNER",
+                tenant_id=tenant.id,
+                user_id=user.id,
+                entity_type="tenant",
+                entity_id=tenant.id,
+                details={"store_name": tenant.name},
+                ip_address=ip_address,
+            )
+            self.db.commit()
+            return GoogleAuthResponse(
+                status="authenticated",
+                auth=self._build_auth_response(tokens, user, tenant, membership),
+            )
+
+        suggested_name = profile.full_name.strip()[:80] or None
+        return GoogleAuthResponse(
+            status="needs_workspace",
+            google_email=profile.email,
+            google_name=profile.full_name,
+            suggested_store_name=suggested_name,
+        )

@@ -1,0 +1,287 @@
+import base64
+import json
+from typing import Optional
+
+from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from app.api.deps import AuthContext
+from app.core.ai_defaults import DEFAULT_VINTED_AI_PROMPT
+from app.core.config import settings
+from app.core.image_security import (
+    ImageOptimizationOptions,
+    sanitize_and_strip_exif,
+    sanitize_display_filename,
+)
+from app.models.audit_log import AuditLog
+from app.models.garment import Garment
+from app.models.notification import Notification
+from app.models.photo import Photo
+from app.models.photo_group import PhotoGroup
+from app.models.refresh_token import RefreshToken
+from app.models.tenant import Tenant
+from app.models.tenant_invitation import TenantInvitation
+from app.models.tenant_member import TenantMember
+from app.models.tenant_settings import TenantSettings
+from app.repositories.audit_repository import AuditRepository
+from app.repositories.tenant_repository import TenantRepository
+from app.repositories.tenant_settings_repository import TenantSettingsRepository
+from app.schemas.settings import (
+    DeleteWorkspaceResponse,
+    ImageOptimizationTestResponse,
+    TenantSettingsRead,
+    UpdateTenantSettingsRequest,
+)
+from app.services import storage_service
+from app.services.auth_service import AuthService
+from app.services.storage_service import verify_key_belongs_to_tenant
+
+READ_CHUNK_SIZE = 256 * 1024
+
+
+class SettingsService:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+        self.repo = TenantSettingsRepository(db)
+        self.audit = AuditRepository(db)
+
+    def _to_read(self, row: TenantSettings, store_name: str) -> TenantSettingsRead:
+        fmt = row.image_output_format if row.image_output_format in {"jpeg", "webp", "original"} else "jpeg"
+        custom_prompt = (row.ai_custom_prompt or "").strip()
+        is_default_prompt = len(custom_prompt) == 0
+        effective_prompt = DEFAULT_VINTED_AI_PROMPT if is_default_prompt else custom_prompt
+        return TenantSettingsRead(
+            tenant_id=row.tenant_id,
+            store_name=store_name,
+            image_optimization_enabled=row.image_optimization_enabled,
+            image_max_dimension_px=row.image_max_dimension_px,
+            image_quality=row.image_quality,
+            image_output_format=fmt,  # type: ignore[arg-type]
+            ai_prompt=effective_prompt,
+            default_ai_prompt=DEFAULT_VINTED_AI_PROMPT,
+            is_default_ai_prompt=is_default_prompt,
+            extra_settings=self.repo.parse_extra_settings(row.extra_settings),
+            updated_at=row.updated_at,
+        )
+
+    def get_settings(self, ctx: AuthContext) -> TenantSettingsRead:
+        existing = self.repo.get_by_tenant_id(ctx.tenant.id)
+        if existing is None:
+            row = self.repo.get_or_create(ctx.tenant.id)
+            self.db.commit()
+            self.db.refresh(row)
+        else:
+            row = existing
+        return self._to_read(row, ctx.tenant.name)
+
+    def update_settings(
+        self,
+        ctx: AuthContext,
+        payload: UpdateTenantSettingsRequest,
+        ip_address: Optional[str] = None,
+    ) -> TenantSettingsRead:
+        row = self.repo.get_or_create(ctx.tenant.id)
+        fields_set = payload.model_fields_set
+
+        if "store_name" in fields_set and payload.store_name is not None:
+            cleaned_store = payload.store_name.strip()
+            if len(cleaned_store) < 2:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="El nombre del espacio debe tener al menos 2 caracteres.",
+                )
+            ctx.tenant.name = cleaned_store
+
+        if "image_optimization_enabled" in fields_set and payload.image_optimization_enabled is not None:
+            row.image_optimization_enabled = payload.image_optimization_enabled
+
+        if "image_max_dimension_px" in fields_set and payload.image_max_dimension_px is not None:
+            row.image_max_dimension_px = payload.image_max_dimension_px
+
+        if "image_quality" in fields_set and payload.image_quality is not None:
+            row.image_quality = payload.image_quality
+
+        if "image_output_format" in fields_set and payload.image_output_format is not None:
+            row.image_output_format = payload.image_output_format
+
+        if payload.reset_ai_prompt_to_default:
+            row.ai_custom_prompt = None
+        elif "ai_custom_prompt" in fields_set:
+            cleaned_prompt = (payload.ai_custom_prompt or "").strip()
+            if not cleaned_prompt or cleaned_prompt == DEFAULT_VINTED_AI_PROMPT.strip():
+                row.ai_custom_prompt = None
+            else:
+                if len(cleaned_prompt) < 20:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="El prompt de IA debe tener al menos 20 caracteres.",
+                    )
+                row.ai_custom_prompt = cleaned_prompt
+
+        if "extra_settings" in fields_set and payload.extra_settings is not None:
+            merged = self.repo.parse_extra_settings(row.extra_settings)
+            merged.update(payload.extra_settings)
+            # Límite defensivo de 32 KB para extra_settings
+            serialized = json.dumps(merged, ensure_ascii=False)
+            if len(serialized) > 32_768:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="El bloque de configuraciones adicionales supera el tamaño permitido.",
+                )
+            row.extra_settings = serialized
+
+        row.updated_by_user_id = ctx.user.id
+
+        self.audit.log(
+            action="SETTINGS_UPDATED",
+            tenant_id=ctx.tenant.id,
+            user_id=ctx.user.id,
+            entity_type="tenant_settings",
+            entity_id=row.id,
+            details={
+                "enabled": row.image_optimization_enabled,
+                "max_px": row.image_max_dimension_px,
+                "quality": row.image_quality,
+                "format": row.image_output_format,
+                "custom_ai_prompt": row.ai_custom_prompt is not None,
+            },
+            ip_address=ip_address,
+        )
+        self.db.commit()
+        self.db.refresh(row)
+        return self._to_read(row, ctx.tenant.name)
+
+    async def test_image_optimization(
+        self,
+        upload: UploadFile,
+        enabled: bool = True,
+        max_dimension_px: int = 1080,
+        quality: int = 76,
+        output_format: str = "jpeg",
+    ) -> ImageOptimizationTestResponse:
+        max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await upload.read(READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"La foto supera el límite máximo de {settings.MAX_UPLOAD_SIZE_MB} MB.",
+                )
+            chunks.append(chunk)
+
+        if total == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No se permiten archivos vacíos.",
+            )
+
+        raw_bytes = b"".join(chunks)
+        options = ImageOptimizationOptions(
+            enabled=enabled,
+            max_dimension_px=max_dimension_px,
+            quality=quality,
+            output_format=output_format,
+        )
+        sanitized = sanitize_and_strip_exif(raw_bytes, options=options)
+
+        orig_size = len(raw_bytes)
+        opt_size = len(sanitized.content)
+        saved = max(0, orig_size - opt_size)
+        pct = round((saved / float(orig_size)) * 100.0, 1) if orig_size > 0 else 0.0
+
+        b64 = base64.b64encode(sanitized.content).decode("ascii")
+        data_url = f"data:{sanitized.mime_type};base64,{b64}"
+
+        return ImageOptimizationTestResponse(
+            original_filename=sanitize_display_filename(upload.filename or "muestra.jpg"),
+            original_size_bytes=orig_size,
+            optimized_size_bytes=opt_size,
+            saved_bytes=saved,
+            savings_percent=pct,
+            original_width=sanitized.original_width,
+            original_height=sanitized.original_height,
+            optimized_width=sanitized.width,
+            optimized_height=sanitized.height,
+            output_mime_type=sanitized.mime_type,
+            output_extension=sanitized.extension,
+            preview_data_url=data_url,
+        )
+
+    def delete_workspace(
+        self,
+        ctx: AuthContext,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> DeleteWorkspaceResponse:
+        """
+        Elimina definitivamente el espacio de trabajo actual junto con:
+        - Todas sus fotos (activas y en papelera) en MySQL y Cloudflare R2 / disco.
+        - Todos sus productos, grupos de fotos, descripciones, códigos y notificaciones.
+        - Todas sus conexiones de invitados, invitaciones, sesiones, configuración y auditoría.
+        """
+        tenant_id = ctx.tenant.id
+        storage_keys = list(
+            set(
+                self.db.scalars(
+                    select(Photo.storage_key).where(Photo.tenant_id == tenant_id)
+                ).all()
+            )
+        )
+
+        # Borrado ordenado de todas las entidades del espacio (compatible con MySQL y SQLite)
+        for model in (
+            Photo,
+            PhotoGroup,
+            Garment,
+            Notification,
+            TenantInvitation,
+            RefreshToken,
+            TenantSettings,
+            TenantMember,
+            AuditLog,
+        ):
+            self.db.execute(delete(model).where(model.tenant_id == tenant_id))
+
+        self.db.execute(delete(Tenant).where(Tenant.id == tenant_id))
+        self.db.flush()
+
+        # Si el propietario tiene otro espacio activo, emite sesión automáticamente para ese espacio
+        switched_auth = None
+        remaining = TenantRepository(self.db).list_active_memberships_for_user(ctx.user.id)
+        if remaining:
+            next_membership = remaining[0]
+            auth_service = AuthService(self.db)
+            tokens = auth_service._issue_tokens(
+                user=ctx.user,
+                tenant=next_membership.tenant,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            switched_auth = auth_service._build_auth_response(
+                tokens=tokens,
+                user=ctx.user,
+                tenant=next_membership.tenant,
+                membership=next_membership,
+            )
+
+        self.db.commit()
+
+        # Purga física de todas las imágenes en R2 / disco tras confirmar la transacción en BD
+        for key in storage_keys:
+            try:
+                verify_key_belongs_to_tenant(key, tenant_id)
+                storage_service.storage_backend.delete_file(key)
+            except Exception:
+                # No bloqueamos si algún objeto ya no existía en almacenamiento
+                pass
+
+        return DeleteWorkspaceResponse(
+            deleted_tenant_id=tenant_id,
+            switched_auth=switched_auth,
+        )
