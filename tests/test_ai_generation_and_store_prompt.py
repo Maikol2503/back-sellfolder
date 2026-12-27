@@ -84,14 +84,14 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
     assert cfg_a["ai_prompt"] == DEFAULT_VINTED_AI_PROMPT
 
     # 2. Crear producto con Grupo 1 (6 fotos) y Grupo 2 (1 foto grande de 2048x2048)
-    garment = client.post("/api/garments", headers=hdr_a, json={}).json()
-    g1 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_a, json={}).json()
-    g2 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_a, json={}).json()
+    garment = client.post("/api/products", headers=hdr_a, json={}).json()
+    g1 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_a, json={}).json()
+    g2 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_a, json={}).json()
 
-    assert client.post(f"/api/photo-groups/{g1['id']}/generate-ai", headers=hdr_a).status_code == 400
+    assert client.post(f"/api/folders/{g1['id']}/generate-ai", headers=hdr_a).status_code == 400
 
     client.post(
-        f"/api/photo-groups/{g1['id']}/photos",
+        f"/api/folders/{g1['id']}/photos",
         headers=hdr_a,
         files=[
             ("files", ("front.jpg", _make_sample_jpeg((20, 40, 90), 1600, 2000), "image/jpeg")),
@@ -103,7 +103,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
         ],
     )
     client.post(
-        f"/api/photo-groups/{g2['id']}/photos",
+        f"/api/folders/{g2['id']}/photos",
         headers=hdr_a,
         files=[
             ("files", ("single_2048.jpg", _make_sample_jpeg((90, 20, 40), 2048, 2048), "image/jpeg")),
@@ -137,7 +137,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
     monkeypatch.setattr(ai_service, "_gemini_http_post", _fake_post_ok)
 
     # 3. Grupo 1 (6 fotos): envía 1 ÚNICO collage ligero, thinkingLevel="MINIMAL", y NO guarda en BD
-    gen_res = client.post(f"/api/photo-groups/{g1['id']}/generate-ai", headers=hdr_a)
+    gen_res = client.post(f"/api/folders/{g1['id']}/generate-ai", headers=hdr_a)
     assert gen_res.status_code == 200
     assert len(captured_calls) == 1
 
@@ -153,16 +153,16 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
     assert body["size"] == "L"
 
     # REGLA CRÍTICA: La BD sigue vacía hasta que el usuario pulse "Guardar detalles" (PATCH)
-    db_g1 = client.get(f"/api/photo-groups/{g1['id']}", headers=hdr_a).json()
+    db_g1 = client.get(f"/api/folders/{g1['id']}", headers=hdr_a).json()
     assert db_g1["title"] == ""
     assert db_g1["description"] == ""
-    db_garment = client.get(f"/api/garments/{garment['id']}", headers=hdr_a).json()
+    db_garment = client.get(f"/api/products/{garment['id']}", headers=hdr_a).json()
     assert db_garment["brand"] is None
     assert db_garment["size"] is None
 
     # Cuando el usuario pulsa "Guardar detalles", entonces sí persiste en BD
     saved_g1 = client.patch(
-        f"/api/photo-groups/{g1['id']}",
+        f"/api/folders/{g1['id']}",
         headers=hdr_a,
         json={"title": body["title"], "description": body["description"]},
     )
@@ -171,14 +171,14 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
 
     # REGLA ANTI-DUPLICADOS VINTED: Grupo 2 NO puede guardar el mismo título ni la misma descripción que Grupo 1
     dup_title_res = client.patch(
-        f"/api/photo-groups/{g2['id']}",
+        f"/api/folders/{g2['id']}",
         headers=hdr_a,
         json={"title": f"  {body['title'].upper()}  ", "description": "Otra descripción completamente distinta"},
     )
     assert dup_title_res.status_code == 409
 
     dup_desc_res = client.patch(
-        f"/api/photo-groups/{g2['id']}",
+        f"/api/folders/{g2['id']}",
         headers=hdr_a,
         json={"title": "Otro título distinto para Grupo 2", "description": body["description"]},
     )
@@ -191,7 +191,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
     assert client.get("/api/settings", headers=hdr_b).json()["is_default_ai_prompt"] is True
 
     captured_calls.clear()
-    gen_g2 = client.post(f"/api/photo-groups/{g2['id']}/generate-ai", headers=hdr_a)
+    gen_g2 = client.post(f"/api/folders/{g2['id']}/generate-ai", headers=hdr_a)
     assert gen_g2.status_code == 200
     assert len(captured_calls) == 1
     g2_user_text = [
@@ -199,7 +199,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
         for p in captured_calls[0]["json"]["contents"][0]["parts"]
         if "text" in p
     ][0]
-    assert "REGLA ANTI-DUPLICADOS VINTED" in g2_user_text
+    assert "REGLA ANTI-DUPLICADOS" in g2_user_text
     assert body["title"] in g2_user_text
 
     # Incluso cuando el mock devolvió el mismo texto crudo, la red de seguridad garantiza textos distintos
@@ -209,7 +209,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
 
     # Y se puede guardar sin conflicto en Grupo 2
     save_g2_ok = client.patch(
-        f"/api/photo-groups/{g2['id']}",
+        f"/api/folders/{g2['id']}",
         headers=hdr_a,
         json={"title": g2_draft["title"], "description": g2_draft["description"]},
     )
@@ -235,6 +235,6 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
         return httpx.Response(status_code=503, json={"error": {"message": "Overloaded"}})
 
     monkeypatch.setattr(ai_service, "_gemini_http_post", _fake_post_error)
-    err_res = client.post(f"/api/photo-groups/{g1['id']}/generate-ai", headers=hdr_a)
+    err_res = client.post(f"/api/folders/{g1['id']}/generate-ai", headers=hdr_a)
     assert err_res.status_code == 502
     assert failed_attempts == 1

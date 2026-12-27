@@ -5,6 +5,7 @@ from sqlalchemy import create_engine, pool
 
 from app.core.config import settings
 from app.db.base import Base
+from app.db.session import build_mysql_connect_args
 import app.models  # noqa: F401 - Registra todos los modelos en Base.metadata
 
 config = context.config
@@ -33,6 +34,7 @@ def run_migrations_online() -> None:
     """Ejecuta migraciones conectándose a MySQL usando DATABASE_URL del .env."""
     connectable = create_engine(
         settings.DATABASE_URL,
+        connect_args=build_mysql_connect_args(settings.DATABASE_URL),
         poolclass=pool.NullPool,
     )
 

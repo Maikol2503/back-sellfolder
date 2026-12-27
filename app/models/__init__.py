@@ -1,8 +1,8 @@
 from app.models.audit_log import AuditLog
-from app.models.garment import Garment
+from app.models.folder import Folder
 from app.models.notification import Notification
 from app.models.photo import Photo
-from app.models.photo_group import PhotoGroup
+from app.models.product import Product
 from app.models.refresh_token import RefreshToken
 from app.models.tenant import Tenant
 from app.models.tenant_invitation import TenantInvitation
@@ -12,10 +12,10 @@ from app.models.user import User
 
 __all__ = [
     "AuditLog",
-    "Garment",
+    "Folder",
     "Notification",
     "Photo",
-    "PhotoGroup",
+    "Product",
     "RefreshToken",
     "Tenant",
     "TenantInvitation",

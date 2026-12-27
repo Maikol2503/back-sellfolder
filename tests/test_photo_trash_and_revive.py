@@ -58,15 +58,15 @@ def test_individual_photo_trash_selective_revive_and_orphan_cleanup(
 
     # 1. Crear producto #7777 con Grupo 1 (2 fotos) y Grupo 2 (1 foto)
     garment = client.post(
-        "/api/garments",
+        "/api/products",
         headers=hdr_a,
         json={"code": "7777", "name": "Zapatillas Retro"},
     ).json()
-    g1 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_a, json={}).json()
-    g2 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_a, json={}).json()
+    g1 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_a, json={}).json()
+    g2 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_a, json={}).json()
 
     up_g1 = client.post(
-        f"/api/photo-groups/{g1['id']}/photos",
+        f"/api/folders/{g1['id']}/photos",
         headers=hdr_a,
         files=[
             ("files", ("f1.jpg", _tiny_jpeg((200, 30, 30)), "image/jpeg")),
@@ -74,7 +74,7 @@ def test_individual_photo_trash_selective_revive_and_orphan_cleanup(
         ],
     ).json()
     up_g2 = client.post(
-        f"/api/photo-groups/{g2['id']}/photos",
+        f"/api/folders/{g2['id']}/photos",
         headers=hdr_a,
         files=[("files", ("f3.jpg", _tiny_jpeg((30, 30, 200)), "image/jpeg"))],
     ).json()
@@ -83,11 +83,11 @@ def test_individual_photo_trash_selective_revive_and_orphan_cleanup(
     p3_id = up_g2[0]["id"]
 
     # 2. Eliminar el producto entero -> las 3 fotos salen individuales en la papelera con su miniatura
-    assert client.delete(f"/api/garments/{garment['id']}", headers=hdr_a).status_code == 204
+    assert client.delete(f"/api/products/{garment['id']}", headers=hdr_a).status_code == 204
 
     trash_list = client.get("/api/photos?only_trashed=true", headers=hdr_mama).json()
     assert trash_list["total"] == 3
-    assert all(item["garment_code"] == "7777" for item in trash_list["items"])
+    assert all(item["product_code"] == "7777" for item in trash_list["items"])
 
     # Miniatura visible en papelera para miembros de la tienda, pero bloqueada (404) para otra tienda
     assert client.get(f"/api/photos/{p1_id}/file", headers=hdr_mama).status_code == 200
@@ -107,11 +107,11 @@ def test_individual_photo_trash_selective_revive_and_orphan_cleanup(
     assert trash_after_revive["total"] == 2
 
     # Y el producto #7777 revivió en el catálogo activo con 1 sola foto en Grupo 1
-    revived_detail = client.get(f"/api/garments/{garment['id']}", headers=hdr_a)
+    revived_detail = client.get(f"/api/products/{garment['id']}", headers=hdr_a)
     assert revived_detail.status_code == 200
-    assert len(revived_detail.json()["groups"]) == 1
-    assert len(revived_detail.json()["groups"][0]["photos"]) == 1
-    assert revived_detail.json()["groups"][0]["photos"][0]["id"] == p1_id
+    assert len(revived_detail.json()["folders"]) == 1
+    assert len(revived_detail.json()["folders"][0]["photos"]) == 1
+    assert revived_detail.json()["folders"][0]["photos"][0]["id"] == p1_id
 
     # 4. Empleado NO puede borrar definitivo ni vaciar papelera (403)
     assert (
@@ -126,7 +126,7 @@ def test_individual_photo_trash_selective_revive_and_orphan_cleanup(
 
     # 5. Al enviar todo el producto a papelera y eliminar definitivamente todas sus fotos,
     #    el contenedor vacío #7777 se limpia automáticamente permitiendo reutilizar el código 7777
-    assert client.delete(f"/api/garments/{garment['id']}", headers=hdr_a).status_code == 204
+    assert client.delete(f"/api/products/{garment['id']}", headers=hdr_a).status_code == 204
     perm_del = client.post(
         "/api/photos/bulk-permanent-delete",
         headers=hdr_a,
@@ -138,7 +138,7 @@ def test_individual_photo_trash_selective_revive_and_orphan_cleanup(
     assert client.get("/api/photos?only_trashed=true", headers=hdr_a).json()["total"] == 0
 
     reused = client.post(
-        "/api/garments",
+        "/api/products",
         headers=hdr_a,
         json={"code": "7777", "name": "Nuevo producto con código liberado"},
     )

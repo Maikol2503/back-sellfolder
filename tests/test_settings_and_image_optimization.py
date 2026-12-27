@@ -152,10 +152,10 @@ def test_tenant_settings_extensibility_and_visually_lossless_optimization(
     assert cfg_b["extra_settings"] == {}
 
     # 4. Subida real a Grupo 1 en Tienda A aplica automáticamente 1600px + WebP configurado en BD
-    garment = client.post("/api/garments", headers=hdr_a, json={"name": "Sudadera"}).json()
-    group1 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_a, json={}).json()
+    garment = client.post("/api/products", headers=hdr_a, json={"name": "Sudadera"}).json()
+    group1 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_a, json={}).json()
     up_real = client.post(
-        f"/api/photo-groups/{group1['id']}/photos",
+        f"/api/folders/{group1['id']}/photos",
         headers=hdr_a,
         files=[("files", ("sudadera_4k.png", heavy_png, "image/png"))],
     )
@@ -203,13 +203,13 @@ def test_delete_workspace_purges_all_data_and_photos(client: TestClient) -> None
 
     # Subir un producto con grupo y foto real en Espacio Uno
     garment = client.post(
-        "/api/garments",
+        "/api/products",
         headers=hdr_1,
         json={"code": "901", "name": "Camisa"},
     ).json()
-    grp = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_1, json={}).json()
+    grp = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_1, json={}).json()
     up = client.post(
-        f"/api/photo-groups/{grp['id']}/photos",
+        f"/api/folders/{grp['id']}/photos",
         headers=hdr_1,
         files=[("files", ("camisa.png", _make_high_res_png_garment(400, 300), "image/png"))],
     ).json()
@@ -245,7 +245,7 @@ def test_delete_workspace_purges_all_data_and_photos(client: TestClient) -> None
     # Todos los archivos físicos del espacio fueron purgados y el invitado ya no tiene acceso
     files_after = [p for p in tenant_dir.rglob("*") if p.is_file()] if tenant_dir.exists() else []
     assert files_after == []
-    assert client.get("/api/garments", headers=hdr_guest).status_code == 403
+    assert client.get("/api/products", headers=hdr_guest).status_code == 403
 
     # Si elimina también Espacio Dos (su último espacio), switched_auth es None
     hdr_ws2 = _auth_header(body["switched_auth"]["tokens"]["access_token"])

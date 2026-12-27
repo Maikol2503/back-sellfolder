@@ -10,8 +10,8 @@ from app.db.base import Base, TimestampMixin
 
 class Notification(Base, TimestampMixin):
     """
-    Notificaciones persistentes por miembro y tienda.
-    Guarda un snapshot de los datos del producto/grupo para que la notificación
+    Notificaciones persistentes por miembro y espacio de trabajo.
+    Guarda un snapshot de los datos del producto/carpeta para que la notificación
     permanezca intacta incluso si el dueño elimina el producto y sus fotos de R2.
     """
 
@@ -41,9 +41,9 @@ class Notification(Base, TimestampMixin):
         default=None,
     )
     # SET NULL para conservar siempre la notificación aunque el producto sea eliminado definitivamente
-    garment_id: Mapped[Optional[str]] = mapped_column(
+    product_id: Mapped[Optional[str]] = mapped_column(
         String(36),
-        ForeignKey("garments.id", ondelete="SET NULL"),
+        ForeignKey("products.id", ondelete="SET NULL"),
         index=True,
         nullable=True,
         default=None,
@@ -62,17 +62,17 @@ class Notification(Base, TimestampMixin):
         nullable=False,
     )
 
-    garment_code: Mapped[Optional[str]] = mapped_column(
+    product_code: Mapped[Optional[str]] = mapped_column(
         String(64),
         nullable=True,
         default=None,
     )
-    garment_name: Mapped[Optional[str]] = mapped_column(
+    product_name: Mapped[Optional[str]] = mapped_column(
         String(200),
         nullable=True,
         default=None,
     )
-    group_number: Mapped[Optional[int]] = mapped_column(
+    folder_number: Mapped[Optional[int]] = mapped_column(
         Integer,
         nullable=True,
         default=None,
@@ -87,7 +87,6 @@ class Notification(Base, TimestampMixin):
         nullable=True,
         default=None,
     )
-    # Miniatura ligera (96x96 base64) para que siga viéndose incluso tras borrar el producto de R2
     thumbnail_data_url: Mapped[Optional[str]] = mapped_column(
         Text,
         nullable=True,

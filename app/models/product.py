@@ -8,12 +8,12 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, SoftDeleteMixin, TimestampMixin
 
 
-class Garment(Base, TimestampMixin, SoftDeleteMixin):
-    """Prenda de ropa (ej. 'Camiseta azul talla M', código '1234') aislada por tienda."""
+class Product(Base, TimestampMixin, SoftDeleteMixin):
+    """Producto (ej. 'Chaqueta azul talla M', código '1234') aislado por espacio de trabajo."""
 
-    __tablename__ = "garments"
+    __tablename__ = "products"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "code", name="uq_garments_tenant_code"),
+        UniqueConstraint("tenant_id", "code", name="uq_products_tenant_code"),
     )
 
     id: Mapped[str] = mapped_column(
@@ -70,13 +70,13 @@ class Garment(Base, TimestampMixin, SoftDeleteMixin):
         nullable=True,
     )
 
-    photo_groups = relationship(
-        "PhotoGroup",
-        back_populates="garment",
+    folders = relationship(
+        "Folder",
+        back_populates="product",
         cascade="all, delete-orphan",
     )
     all_photos = relationship(
         "Photo",
         cascade="all, delete-orphan",
-        overlaps="photos,group",
+        overlaps="photos,folder",
     )

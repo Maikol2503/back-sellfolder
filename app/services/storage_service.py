@@ -13,20 +13,20 @@ _SAFE_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 def build_tenant_photo_key(
     tenant_id: str,
-    garment_id: str,
-    group_id: Optional[str],
+    product_id: str,
+    folder_id: Optional[str],
     file_uuid: str,
     extension: str,
 ) -> str:
     """
-    Construye la ruta aislada por tienda (multitenant):
-    - Foto en subcarpeta: tenants/<tenant_id>/garments/<garment_id>/groups/<group_id>/<uuid>.<ext>
-    - Foto suelta:        tenants/<tenant_id>/garments/<garment_id>/loose/<uuid>.<ext>
+    Construye la ruta aislada por espacio de trabajo (multitenant):
+    - Foto en carpeta: tenants/<tenant_id>/products/<product_id>/folders/<folder_id>/<uuid>.<ext>
+    - Foto suelta:     tenants/<tenant_id>/products/<product_id>/loose/<uuid>.<ext>
     """
-    folder_segment = group_id if group_id else "loose"
+    folder_segment = folder_id if folder_id else "loose"
     for label, segment in [
         ("tenant_id", tenant_id),
-        ("garment_id", garment_id),
+        ("product_id", product_id),
         ("folder_segment", folder_segment),
         ("file_uuid", file_uuid),
         ("extension", extension),
@@ -34,9 +34,9 @@ def build_tenant_photo_key(
         if not segment or not _SAFE_SEGMENT_RE.match(segment):
             raise ValueError(f"Segmento inválido en ruta de almacenamiento: {label}")
 
-    if group_id:
-        return f"tenants/{tenant_id}/garments/{garment_id}/groups/{group_id}/{file_uuid}.{extension}"
-    return f"tenants/{tenant_id}/garments/{garment_id}/loose/{file_uuid}.{extension}"
+    if folder_id:
+        return f"tenants/{tenant_id}/products/{product_id}/folders/{folder_id}/{file_uuid}.{extension}"
+    return f"tenants/{tenant_id}/products/{product_id}/loose/{file_uuid}.{extension}"
 
 
 def verify_key_belongs_to_tenant(storage_key: str, tenant_id: str) -> None:

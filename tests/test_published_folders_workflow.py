@@ -49,29 +49,29 @@ def test_taken_vs_published_workflow_and_catalog_filters(client: TestClient) -> 
     ).json()
     hdr_emp2 = _auth_header(emp2["tokens"]["access_token"])
 
-    garment = client.post("/api/garments", headers=hdr_owner, json={"code": "9001"}).json()
-    g1 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_owner, json={}).json()
-    g2 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_owner, json={}).json()
+    garment = client.post("/api/products", headers=hdr_owner, json={"code": "9001"}).json()
+    g1 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_owner, json={}).json()
+    g2 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_owner, json={}).json()
 
     # 1. No se puede marcar como publicado un grupo que aún no está apartado (409)
     unreserved = client.post(
-        f"/api/photo-groups/{g1['id']}/publish",
+        f"/api/folders/{g1['id']}/publish",
         headers=hdr_emp1,
         json={"is_published": True},
     )
     assert unreserved.status_code == 409
 
     # 2. Ana aparta el Grupo 1 -> aparece en "Mis apartados" (is_published=false) y NO en "Mis publicados"
-    take_res = client.post(f"/api/photo-groups/{g1['id']}/take", headers=hdr_emp1)
+    take_res = client.post(f"/api/folders/{g1['id']}/take", headers=hdr_emp1)
     assert take_res.status_code == 200
     assert take_res.json()["is_published"] is False
 
     mine_pending = client.get(
-        "/api/garments?status=available&taken_by_user_id=me&is_published=false",
+        "/api/products?status=available&taken_by_user_id=me&is_published=false",
         headers=hdr_emp1,
     ).json()
     mine_published = client.get(
-        "/api/garments?status=available&taken_by_user_id=me&is_published=true",
+        "/api/products?status=available&taken_by_user_id=me&is_published=true",
         headers=hdr_emp1,
     ).json()
     assert mine_pending["total"] == 1
@@ -79,21 +79,21 @@ def test_taken_vs_published_workflow_and_catalog_filters(client: TestClient) -> 
 
     # 3. Otro invitado (Luis) no puede marcar como publicado ni liberar el grupo apartado por Ana (403)
     forbidden = client.post(
-        f"/api/photo-groups/{g1['id']}/publish",
+        f"/api/folders/{g1['id']}/publish",
         headers=hdr_emp2,
         json={"is_published": True},
     )
     assert forbidden.status_code == 403
 
     forbidden_release = client.post(
-        f"/api/photo-groups/{g1['id']}/release",
+        f"/api/folders/{g1['id']}/release",
         headers=hdr_emp2,
     )
     assert forbidden_release.status_code == 403
 
     # 4. Ana marca su Grupo 1 como "Ya publicado" -> sale de "Mis apartados" y pasa a "Mis publicados"
     pub_res = client.post(
-        f"/api/photo-groups/{g1['id']}/publish",
+        f"/api/folders/{g1['id']}/publish",
         headers=hdr_emp1,
         json={"is_published": True},
     )
@@ -102,11 +102,11 @@ def test_taken_vs_published_workflow_and_catalog_filters(client: TestClient) -> 
     assert pub_res.json()["published_at"] is not None
 
     mine_pending_after = client.get(
-        "/api/garments?status=available&taken_by_user_id=me&is_published=false",
+        "/api/products?status=available&taken_by_user_id=me&is_published=false",
         headers=hdr_emp1,
     ).json()
     mine_published_after = client.get(
-        "/api/garments?status=available&taken_by_user_id=me&is_published=true",
+        "/api/products?status=available&taken_by_user_id=me&is_published=true",
         headers=hdr_emp1,
     ).json()
     assert mine_pending_after["total"] == 0
@@ -114,7 +114,7 @@ def test_taken_vs_published_workflow_and_catalog_filters(client: TestClient) -> 
     assert mine_published_after["items"][0]["id"] == garment["id"]
 
     # 5. Si Ana libera el Grupo 1, se limpia automáticamente is_published y published_at
-    rel_res = client.post(f"/api/photo-groups/{g1['id']}/release", headers=hdr_emp1)
+    rel_res = client.post(f"/api/folders/{g1['id']}/release", headers=hdr_emp1)
     assert rel_res.status_code == 200
     assert rel_res.json()["is_taken"] is False
     assert rel_res.json()["is_published"] is False

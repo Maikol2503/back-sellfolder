@@ -6,10 +6,10 @@ from sqlalchemy.orm import Session
 
 from app.api.routes.audit import router as audit_router
 from app.api.routes.auth import router as auth_router
-from app.api.routes.garments import router as garments_router
+from app.api.routes.folders import router as folders_router
 from app.api.routes.notifications import router as notifications_router
-from app.api.routes.photo_groups import router as photo_groups_router
 from app.api.routes.photos import router as photos_router
+from app.api.routes.products import router as products_router
 from app.api.routes.settings import router as settings_router
 from app.api.routes.team import router as team_router
 from app.db.session import get_db
@@ -17,8 +17,8 @@ from app.db.session import get_db
 api_router = APIRouter()
 api_router.include_router(auth_router)
 api_router.include_router(team_router)
-api_router.include_router(garments_router)
-api_router.include_router(photo_groups_router)
+api_router.include_router(products_router)
+api_router.include_router(folders_router)
 api_router.include_router(photos_router)
 api_router.include_router(notifications_router)
 api_router.include_router(audit_router)

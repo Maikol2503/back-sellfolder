@@ -4,11 +4,11 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-GarmentStatus = Literal["available", "sold", "archived"]
+ProductStatus = Literal["available", "sold", "archived"]
 
 
-class CreateGarmentRequest(BaseModel):
-    """Permite subir primero solo las fotos (SKU opcional y textos opcionales para IA)."""
+class CreateProductRequest(BaseModel):
+    """Permite subir primero solo las fotos (código opcional y textos opcionales para IA)."""
 
     code: Optional[str] = Field(default=None, max_length=50)
     name: Optional[str] = Field(default=None, max_length=160)
@@ -24,7 +24,7 @@ class CreateGarmentRequest(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=2000)
 
 
-class UpdateGarmentRequest(BaseModel):
+class UpdateProductRequest(BaseModel):
     code: Optional[str] = Field(default=None, max_length=50)
     name: Optional[str] = Field(default=None, max_length=160)
     description: Optional[str] = Field(default=None, max_length=5000)
@@ -37,15 +37,15 @@ class UpdateGarmentRequest(BaseModel):
         decimal_places=2,
     )
     notes: Optional[str] = Field(default=None, max_length=2000)
-    status: Optional[GarmentStatus] = None
+    status: Optional[ProductStatus] = None
 
 
-class UpdateGarmentStatusRequest(BaseModel):
-    status: GarmentStatus
+class UpdateProductStatusRequest(BaseModel):
+    status: ProductStatus
 
 
-class CreatePhotoGroupRequest(BaseModel):
-    """Título, descripción y precio son opcionales al subir fotos (los podrá completar la IA después)."""
+class CreateFolderRequest(BaseModel):
+    """Título, descripción y precio son opcionales al crear la carpeta."""
 
     label: Optional[str] = Field(default=None, max_length=100)
     title: Optional[str] = Field(default="", max_length=180)
@@ -58,7 +58,7 @@ class CreatePhotoGroupRequest(BaseModel):
     )
 
 
-class UpdatePhotoGroupRequest(BaseModel):
+class UpdateFolderRequest(BaseModel):
     label: Optional[str] = Field(default=None, max_length=100)
     title: Optional[str] = Field(default=None, max_length=180)
     description: Optional[str] = Field(default=None, max_length=5000)
@@ -70,11 +70,11 @@ class UpdatePhotoGroupRequest(BaseModel):
     )
 
 
-class TakePhotoGroupRequest(BaseModel):
+class TakeFolderRequest(BaseModel):
     note: Optional[str] = Field(default=None, max_length=200)
 
 
-class PublishPhotoGroupRequest(BaseModel):
+class PublishFolderRequest(BaseModel):
     is_published: bool
 
 
@@ -91,19 +91,19 @@ class BulkPhotosActionResponse(BaseModel):
 
 
 class MovePhotosRequest(BaseModel):
-    garment_id: str = Field(..., min_length=10, max_length=36)
+    product_id: str = Field(..., min_length=10, max_length=36)
     photo_ids: list[str] = Field(..., min_length=1, max_length=60)
-    target_group_id: Optional[str] = Field(default=None, max_length=36)
+    target_folder_id: Optional[str] = Field(default=None, max_length=36)
 
 
 class PhotoRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
-    garment_id: str
-    group_id: Optional[str] = None
-    garment_code: Optional[str] = None
-    group_number: Optional[int] = None
+    product_id: str
+    folder_id: Optional[str] = None
+    product_code: Optional[str] = None
+    folder_number: Optional[int] = None
     original_filename: str
     mime_type: str
     file_size_bytes: int
@@ -122,10 +122,10 @@ class TakenByUserRead(BaseModel):
     email: str
 
 
-class PhotoGroupRead(BaseModel):
+class FolderRead(BaseModel):
     id: str
-    garment_id: str
-    group_number: int
+    product_id: str
+    folder_number: int
     label: Optional[str]
     title: str
     description: str
@@ -144,16 +144,16 @@ class PhotoGroupRead(BaseModel):
     updated_at: datetime
 
 
-class GarmentSummaryRead(BaseModel):
+class ProductSummaryRead(BaseModel):
     id: str
     code: Optional[str] = None
     name: Optional[str] = None
     size: Optional[str]
     brand: Optional[str]
     base_price: Optional[Decimal]
-    status: GarmentStatus
-    total_groups_count: int
-    available_groups_count: int
+    status: ProductStatus
+    total_folders_count: int
+    available_folders_count: int
     loose_photos_count: int = 0
     cover_photo_id: Optional[str] = None
     taken_by_names: list[str] = []
@@ -162,27 +162,27 @@ class GarmentSummaryRead(BaseModel):
     updated_at: datetime
 
 
-class GarmentDetailRead(GarmentSummaryRead):
+class ProductDetailRead(ProductSummaryRead):
     description: Optional[str] = None
     notes: Optional[str]
     loose_photos: list[PhotoRead] = []
-    groups: list[PhotoGroupRead]
-    groups_total: int
-    groups_limit: int
-    groups_offset: int
-    groups_has_more: bool
+    folders: list[FolderRead]
+    folders_total: int
+    folders_limit: int
+    folders_offset: int
+    folders_has_more: bool
 
 
-class GarmentListResponse(BaseModel):
-    items: list[GarmentSummaryRead]
+class ProductListResponse(BaseModel):
+    items: list[ProductSummaryRead]
     total: int
     limit: int
     offset: int
     has_more: bool
 
 
-class PhotoGroupListResponse(BaseModel):
-    items: list[PhotoGroupRead]
+class FolderListResponse(BaseModel):
+    items: list[FolderRead]
     total: int
     limit: int
     offset: int
@@ -197,7 +197,7 @@ class PhotoListResponse(BaseModel):
     has_more: bool
 
 
-class AIGenerateGroupResponse(BaseModel):
+class AIGenerateFolderResponse(BaseModel):
     """Borrador devuelto por la IA (NO se guarda en BD hasta que el usuario pulse Guardar)."""
 
     title: str

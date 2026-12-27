@@ -15,10 +15,10 @@ from app.core.image_security import (
     sanitize_display_filename,
 )
 from app.models.audit_log import AuditLog
-from app.models.garment import Garment
+from app.models.folder import Folder
 from app.models.notification import Notification
 from app.models.photo import Photo
-from app.models.photo_group import PhotoGroup
+from app.models.product import Product
 from app.models.refresh_token import RefreshToken
 from app.models.tenant import Tenant
 from app.models.tenant_invitation import TenantInvitation
@@ -237,8 +237,8 @@ class SettingsService:
         # Borrado ordenado de todas las entidades del espacio (compatible con MySQL y SQLite)
         for model in (
             Photo,
-            PhotoGroup,
-            Garment,
+            Folder,
+            Product,
             Notification,
             TenantInvitation,
             RefreshToken,

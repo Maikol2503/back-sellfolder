@@ -13,7 +13,7 @@ router = APIRouter(prefix="/audit", tags=["audit"])
 
 @router.get("", response_model=AuditLogListResponse)
 def list_audit_logs(
-    action: Optional[str] = Query(default=None, max_length=64, description="Filtrar por acción, ej. PHOTO_GROUP_TAKEN"),
+    action: Optional[str] = Query(default=None, max_length=64, description="Filtrar por acción, ej. FOLDER_TAKEN"),
     user_id: Optional[str] = Query(default=None, max_length=36, description="Filtrar por miembro del equipo"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),

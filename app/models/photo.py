@@ -8,7 +8,7 @@ from app.db.base import Base, SoftDeleteMixin, TimestampMixin
 
 
 class Photo(Base, TimestampMixin, SoftDeleteMixin):
-    """Foto individual perteneciente a un PhotoGroup, almacenada sin EXIF y con nombre UUID."""
+    """Foto individual perteneciente a una carpeta (Folder) de un producto, almacenada sin EXIF."""
 
     __tablename__ = "photos"
 
@@ -23,19 +23,19 @@ class Photo(Base, TimestampMixin, SoftDeleteMixin):
         index=True,
         nullable=False,
     )
-    garment_id: Mapped[str] = mapped_column(
+    product_id: Mapped[str] = mapped_column(
         String(36),
-        ForeignKey("garments.id", ondelete="CASCADE"),
+        ForeignKey("products.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
     )
-    group_id: Mapped[Optional[str]] = mapped_column(
+    folder_id: Mapped[Optional[str]] = mapped_column(
         String(36),
-        ForeignKey("photo_groups.id", ondelete="CASCADE"),
+        ForeignKey("folders.id", ondelete="CASCADE"),
         index=True,
         nullable=True,
     )
-    # Ruta relativa controlada por el servidor: <tenant_id>/<group_id>/<uuid>.<ext>
+    # Ruta relativa controlada por el servidor: tenants/<tenant_id>/products/<product_id>/folders/<folder_id>/<uuid>.<ext>
     storage_key: Mapped[str] = mapped_column(
         String(255),
         unique=True,
@@ -77,4 +77,4 @@ class Photo(Base, TimestampMixin, SoftDeleteMixin):
         nullable=True,
     )
 
-    group = relationship("PhotoGroup", back_populates="photos")
+    folder = relationship("Folder", back_populates="photos")

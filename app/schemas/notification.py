@@ -3,20 +3,20 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
 
-NotificationEventType = Literal["GARMENT_SOLD", "GARMENT_DELETED"]
+NotificationEventType = Literal["PRODUCT_SOLD", "PRODUCT_DELETED"]
 
 
 class NotificationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
-    garment_id: Optional[str] = None
+    product_id: Optional[str] = None
     event_type: str
     title: str
     message: str
-    garment_code: Optional[str] = None
-    garment_name: Optional[str] = None
-    group_number: Optional[int] = None
+    product_code: Optional[str] = None
+    product_name: Optional[str] = None
+    folder_number: Optional[int] = None
     actor_name: Optional[str] = None
     cover_photo_id: Optional[str] = None
     thumbnail_data_url: Optional[str] = None

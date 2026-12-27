@@ -35,19 +35,19 @@ def move_photos(
 
 @router.get("", response_model=PhotoListResponse)
 def list_photos(
-    garment_id: Optional[str] = Query(default=None, max_length=36),
-    group_id: Optional[str] = Query(default=None, max_length=36),
+    product_id: Optional[str] = Query(default=None, max_length=36),
+    folder_id: Optional[str] = Query(default=None, max_length=36),
     only_trashed: bool = Query(default=False, description="Ver papelera global o filtrada de fotos"),
     limit: int = Query(default=24, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     ctx: AuthContext = Depends(require_permission("can_view")),
     db: Session = Depends(get_db),
 ) -> PhotoListResponse:
-    """Galería o papelera paginada de fotos de la tienda (nunca envía miles de registros de golpe)."""
+    """Galería o papelera paginada de fotos del espacio de trabajo."""
     return PhotoService(db).list_photos(
         ctx=ctx,
-        garment_id=garment_id,
-        group_id=group_id,
+        product_id=product_id,
+        folder_id=folder_id,
         only_trashed=only_trashed,
         limit=limit,
         offset=offset,

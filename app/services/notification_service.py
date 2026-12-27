@@ -9,10 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext
-from app.models.garment import Garment
+from app.models.folder import Folder
 from app.models.notification import Notification
 from app.models.photo import Photo
-from app.models.photo_group import PhotoGroup
+from app.models.product import Product
 from app.repositories.notification_repository import NotificationRepository
 from app.schemas.notification import (
     MarkAllReadResponse,
@@ -22,7 +22,7 @@ from app.schemas.notification import (
 )
 from app.services import storage_service
 
-EventKind = Literal["GARMENT_SOLD", "GARMENT_DELETED"]
+EventKind = Literal["PRODUCT_SOLD", "PRODUCT_DELETED"]
 
 
 def _build_thumbnail_data_url(storage_key: str) -> Optional[str]:
@@ -55,37 +55,37 @@ class NotificationService:
         self.repo = NotificationRepository(db)
 
     @staticmethod
-    def _garment_label(garment: Garment) -> str:
+    def _product_label(product: Product) -> str:
         ignored = {"Prenda sin título", "Producto sin título", ""}
-        clean_name = (garment.name or "").strip()
-        if garment.code and clean_name not in ignored:
-            return f"#{garment.code} · {clean_name}"
-        if garment.code:
-            return f"Producto #{garment.code}"
+        clean_name = (product.name or "").strip()
+        if product.code and clean_name not in ignored:
+            return f"#{product.code} · {clean_name}"
+        if product.code:
+            return f"Producto #{product.code}"
         if clean_name not in ignored:
             return clean_name
         return "Producto sin código"
 
-    def _find_cover_photo_for_garment_or_groups(
+    def _find_cover_photo_for_product_or_folders(
         self,
         tenant_id: str,
-        garment_id: str,
-        preferred_group_ids: list[str],
+        product_id: str,
+        preferred_folder_ids: list[str],
     ) -> Optional[Photo]:
-        """Busca primero la portada del grupo apartado; si no tiene, usa la portada general del producto."""
-        if preferred_group_ids:
-            stmt_grp = (
+        """Busca primero la portada de la carpeta apartada; si no tiene, usa la portada general del producto."""
+        if preferred_folder_ids:
+            stmt_fld = (
                 select(Photo)
                 .where(
                     Photo.tenant_id == tenant_id,
-                    Photo.garment_id == garment_id,
-                    Photo.group_id.in_(preferred_group_ids),
+                    Photo.product_id == product_id,
+                    Photo.folder_id.in_(preferred_folder_ids),
                     Photo.deleted_at.is_(None),
                 )
                 .order_by(Photo.position.asc(), Photo.created_at.asc())
                 .limit(1)
             )
-            found = self.db.scalar(stmt_grp)
+            found = self.db.scalar(stmt_fld)
             if found is not None:
                 return found
 
@@ -93,7 +93,7 @@ class NotificationService:
             select(Photo)
             .where(
                 Photo.tenant_id == tenant_id,
-                Photo.garment_id == garment_id,
+                Photo.product_id == product_id,
                 Photo.deleted_at.is_(None),
             )
             .order_by(Photo.position.asc(), Photo.created_at.asc())
@@ -101,53 +101,53 @@ class NotificationService:
         )
         return self.db.scalar(stmt_any)
 
-    def notify_garment_holders(
+    def notify_product_holders(
         self,
         tenant_id: str,
-        garment: Garment,
+        product: Product,
         actor_user_id: str,
         actor_name: str,
         event_type: EventKind,
     ) -> int:
         """
         Genera una notificación persistente para cada miembro (distinto de quien ejecuta la acción)
-        que tenga algún grupo de fotos apartado en este producto.
+        que tenga alguna carpeta apartada en este producto.
         """
         stmt = (
-            select(PhotoGroup)
+            select(Folder)
             .where(
-                PhotoGroup.tenant_id == tenant_id,
-                PhotoGroup.garment_id == garment.id,
-                PhotoGroup.deleted_at.is_(None),
-                PhotoGroup.is_taken.is_(True),
-                PhotoGroup.taken_by_user_id.is_not(None),
-                PhotoGroup.taken_by_user_id != actor_user_id,
+                Folder.tenant_id == tenant_id,
+                Folder.product_id == product.id,
+                Folder.deleted_at.is_(None),
+                Folder.is_taken.is_(True),
+                Folder.taken_by_user_id.is_not(None),
+                Folder.taken_by_user_id != actor_user_id,
             )
-            .order_by(PhotoGroup.group_number.asc())
+            .order_by(Folder.folder_number.asc())
         )
-        taken_groups = list(self.db.scalars(stmt).all())
-        if not taken_groups:
+        taken_folders = list(self.db.scalars(stmt).all())
+        if not taken_folders:
             return 0
 
-        label = self._garment_label(garment)
-        groups_by_user: dict[str, list[PhotoGroup]] = {}
-        for grp in taken_groups:
-            uid = grp.taken_by_user_id
+        label = self._product_label(product)
+        folders_by_user: dict[str, list[Folder]] = {}
+        for fld in taken_folders:
+            uid = fld.taken_by_user_id
             if uid:
-                groups_by_user.setdefault(uid, []).append(grp)
+                folders_by_user.setdefault(uid, []).append(fld)
 
-        # Caché local por photo_id para no regenerar la misma miniatura varias veces
         thumb_cache: dict[str, Optional[str]] = {}
         created_count = 0
 
-        for recipient_id, user_groups in groups_by_user.items():
-            group_nums = ", ".join(f"Grupo {g.group_number}" for g in user_groups)
-            first_group_num = user_groups[0].group_number
+        for recipient_id, user_folders in folders_by_user.items():
+            folder_nums = ", ".join(f"Carpeta {f.folder_number}" for f in user_folders)
+            first_folder_num = user_folders[0].folder_number
+            apartada_word = "apartada" if len(user_folders) == 1 else "apartadas"
 
-            cover_photo = self._find_cover_photo_for_garment_or_groups(
+            cover_photo = self._find_cover_photo_for_product_or_folders(
                 tenant_id=tenant_id,
-                garment_id=garment.id,
-                preferred_group_ids=[g.id for g in user_groups],
+                product_id=product.id,
+                preferred_folder_ids=[f.id for f in user_folders],
             )
             cover_photo_id: Optional[str] = None
             thumb_data_url: Optional[str] = None
@@ -157,16 +157,16 @@ class NotificationService:
                     thumb_cache[cover_photo.id] = _build_thumbnail_data_url(cover_photo.storage_key)
                 thumb_data_url = thumb_cache[cover_photo.id]
 
-            if event_type == "GARMENT_SOLD":
+            if event_type == "PRODUCT_SOLD":
                 title = f"Vendido: {label}"
                 message = (
-                    f"{actor_name} marcó como vendido {label} ({group_nums} que tenías apartado). "
-                    f"Retíralo de Vinted o de otras plataformas si aún lo tienes publicado."
+                    f"{actor_name} marcó como vendido {label} ({folder_nums} que tenías {apartada_word}). "
+                    f"Retíralo de las plataformas de venta donde lo tengas publicado."
                 )
             else:
                 title = f"Producto eliminado: {label}"
                 message = (
-                    f"{actor_name} eliminó {label} ({group_nums} que tenías apartado). "
+                    f"{actor_name} eliminó {label} ({folder_nums} que tenías {apartada_word}). "
                     f"Revísalo y bórralo de tus anuncios si ya no está disponible."
                 )
 
@@ -175,13 +175,13 @@ class NotificationService:
                     tenant_id=tenant_id,
                     recipient_user_id=recipient_id,
                     actor_user_id=actor_user_id,
-                    garment_id=garment.id,
+                    product_id=product.id,
                     event_type=event_type,
                     title=title[:200],
                     message=message,
-                    garment_code=garment.code,
-                    garment_name=garment.name,
-                    group_number=first_group_num,
+                    product_code=product.code,
+                    product_name=product.name,
+                    folder_number=first_folder_num,
                     actor_name=actor_name,
                     cover_photo_id=cover_photo_id,
                     thumbnail_data_url=thumb_data_url,
@@ -213,20 +213,19 @@ class NotificationService:
             offset=offset,
         )
 
-        # Respaldo para notificaciones antiguas (incluye fotos en papelera cuya portada sigue conservada)
-        missing_garment_ids = {
-            r.garment_id
+        missing_product_ids = {
+            r.product_id
             for r in rows
-            if r.garment_id and not r.thumbnail_data_url and not r.cover_photo_id
+            if r.product_id and not r.thumbnail_data_url and not r.cover_photo_id
         }
         fallback_covers: dict[str, str] = {}
-        if missing_garment_ids:
+        if missing_product_ids:
             photo_rows = list(
                 self.db.scalars(
                     select(Photo)
                     .where(
                         Photo.tenant_id == ctx.tenant.id,
-                        Photo.garment_id.in_(missing_garment_ids),
+                        Photo.product_id.in_(missing_product_ids),
                     )
                     .order_by(
                         Photo.deleted_at.is_(None).desc(),
@@ -236,14 +235,14 @@ class NotificationService:
                 ).all()
             )
             for p in photo_rows:
-                if p.garment_id not in fallback_covers:
-                    fallback_covers[p.garment_id] = p.id
+                if p.product_id not in fallback_covers:
+                    fallback_covers[p.product_id] = p.id
 
         items: list[NotificationRead] = []
         for r in rows:
             dto = NotificationRead.model_validate(r)
-            if not dto.cover_photo_id and r.garment_id and r.garment_id in fallback_covers:
-                dto.cover_photo_id = fallback_covers[r.garment_id]
+            if not dto.cover_photo_id and r.product_id and r.product_id in fallback_covers:
+                dto.cover_photo_id = fallback_covers[r.product_id]
             items.append(dto)
 
         return NotificationListResponse(

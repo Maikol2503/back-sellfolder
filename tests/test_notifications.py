@@ -63,15 +63,15 @@ def test_notifications_persist_when_product_is_sold_and_permanently_deleted(
 
     # Dueño crea producto #1234 con 2 grupos distintos
     garment = client.post(
-        "/api/garments",
+        "/api/products",
         headers=hdr_owner,
         json={"code": "1234", "name": "Chaqueta Vintage"},
     ).json()
-    g1 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_owner, json={}).json()
-    g2 = client.post(f"/api/garments/{garment['id']}/groups", headers=hdr_owner, json={}).json()
+    g1 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_owner, json={}).json()
+    g2 = client.post(f"/api/products/{garment['id']}/folders", headers=hdr_owner, json={}).json()
 
     up = client.post(
-        f"/api/photo-groups/{g1['id']}/photos",
+        f"/api/folders/{g1['id']}/photos",
         headers=hdr_owner,
         files=[
             ("files", ("chaqueta_portada.jpg", _make_sample_jpeg(), "image/jpeg")),
@@ -83,31 +83,31 @@ def test_notifications_persist_when_product_is_sold_and_permanently_deleted(
     cover_photo_id = up.json()[0]["id"]
 
     # Novia aparta Grupo 1 y Mamá aparta Grupo 2
-    assert client.post(f"/api/photo-groups/{g1['id']}/take", headers=hdr_novia).status_code == 200
-    assert client.post(f"/api/photo-groups/{g2['id']}/take", headers=hdr_mama).status_code == 200
+    assert client.post(f"/api/folders/{g1['id']}/take", headers=hdr_novia).status_code == 200
+    assert client.post(f"/api/folders/{g2['id']}/take", headers=hdr_mama).status_code == 200
 
     # Verificar filtro taken_by_user_id=me y por usuario
-    mine_novia = client.get("/api/garments?taken_by_user_id=me", headers=hdr_novia).json()
+    mine_novia = client.get("/api/products?taken_by_user_id=me", headers=hdr_novia).json()
     assert mine_novia["total"] == 1
     assert mine_novia["items"][0]["id"] == garment["id"]
 
-    # Dueño marca el producto como vendido -> Novia y Mamá reciben notificación GARMENT_SOLD
+    # Dueño marca el producto como vendido -> Novia y Mamá reciben notificación PRODUCT_SOLD
     sold_res = client.patch(
-        f"/api/garments/{garment['id']}",
+        f"/api/products/{garment['id']}",
         headers=hdr_owner,
         json={"status": "sold"},
     )
     assert sold_res.status_code == 200
 
     # Dueño manda a papelera el producto vendido: todas las fotos van a papelera
-    assert client.delete(f"/api/garments/{garment['id']}", headers=hdr_owner).status_code == 204
+    assert client.delete(f"/api/products/{garment['id']}", headers=hdr_owner).status_code == 204
     trash_after_sold = client.get("/api/photos?only_trashed=true", headers=hdr_owner).json()
     assert trash_after_sold["total"] == 3
     # La foto de portada sigue accesible para notificaciones
     assert client.get(f"/api/photos/{cover_photo_id}/file", headers=hdr_novia).status_code == 200
 
     # Luego el dueño borra definitivamente el producto de la papelera
-    assert client.delete(f"/api/garments/{garment['id']}/permanent", headers=hdr_owner).status_code == 204
+    assert client.delete(f"/api/products/{garment['id']}/permanent", headers=hdr_owner).status_code == 204
 
     # Aunque el producto ya no existe en BD, Novia y Mamá conservan su notificación intacta
     unread_novia = client.get("/api/notifications/unread-count", headers=hdr_novia).json()
@@ -116,18 +116,18 @@ def test_notifications_persist_when_product_is_sold_and_permanently_deleted(
     notif_novia = client.get("/api/notifications", headers=hdr_novia).json()
     assert notif_novia["total"] == 1
     item_n = notif_novia["items"][0]
-    assert item_n["event_type"] == "GARMENT_SOLD"
-    assert item_n["garment_id"] is None  # Producto ya eliminado
-    assert item_n["garment_code"] == "1234"
-    assert item_n["garment_name"] == "Chaqueta Vintage"
-    assert item_n["group_number"] == 1
+    assert item_n["event_type"] == "PRODUCT_SOLD"
+    assert item_n["product_id"] is None  # Producto ya eliminado
+    assert item_n["product_code"] == "1234"
+    assert item_n["product_name"] == "Chaqueta Vintage"
+    assert item_n["folder_number"] == 1
     assert item_n["thumbnail_data_url"].startswith("data:image/jpeg;base64,")
     assert "Maikol" in item_n["message"]
-    assert "Vinted" in item_n["message"]
+    assert "Carpeta 1" in item_n["message"]
 
     notif_mama = client.get("/api/notifications", headers=hdr_mama).json()
     assert notif_mama["total"] == 1
-    assert notif_mama["items"][0]["group_number"] == 2
+    assert notif_mama["items"][0]["folder_number"] == 2
 
     # Marcar como leída
     read_res = client.post(f"/api/notifications/{item_n['id']}/read", headers=hdr_novia)
@@ -135,20 +135,20 @@ def test_notifications_persist_when_product_is_sold_and_permanently_deleted(
     assert read_res.json()["is_read"] is True
     assert client.get("/api/notifications/unread-count", headers=hdr_novia).json()["unread_count"] == 0
 
-    # Segundo caso: producto aún disponible eliminado directamente por el dueño -> GARMENT_DELETED
+    # Segundo caso: producto aún disponible eliminado directamente por el dueño -> PRODUCT_DELETED
     garment_2 = client.post(
-        "/api/garments",
+        "/api/products",
         headers=hdr_owner,
         json={"code": "5678", "name": "Bolso Negro"},
     ).json()
-    g2_1 = client.post(f"/api/garments/{garment_2['id']}/groups", headers=hdr_owner, json={}).json()
-    assert client.post(f"/api/photo-groups/{g2_1['id']}/take", headers=hdr_mama).status_code == 200
-    assert client.delete(f"/api/garments/{garment_2['id']}", headers=hdr_owner).status_code == 204
+    g2_1 = client.post(f"/api/products/{garment_2['id']}/folders", headers=hdr_owner, json={}).json()
+    assert client.post(f"/api/folders/{g2_1['id']}/take", headers=hdr_mama).status_code == 200
+    assert client.delete(f"/api/products/{garment_2['id']}", headers=hdr_owner).status_code == 204
 
     mama_unread = client.get("/api/notifications?only_unread=true", headers=hdr_mama).json()
     assert mama_unread["total"] == 2
-    assert mama_unread["items"][0]["event_type"] == "GARMENT_DELETED"
-    assert mama_unread["items"][0]["garment_code"] == "5678"
+    assert mama_unread["items"][0]["event_type"] == "PRODUCT_DELETED"
+    assert mama_unread["items"][0]["product_code"] == "5678"
 
     # Marcar todas como leídas
     all_read = client.post("/api/notifications/read-all", headers=hdr_mama).json()

@@ -14,10 +14,10 @@ from sqlalchemy.orm import Session
 from app.api.deps import AuthContext
 from app.core.ai_defaults import DEFAULT_VINTED_AI_PROMPT
 from app.core.config import settings
-from app.repositories.garment_repository import GarmentRepository
-from app.repositories.photo_group_repository import PhotoGroupRepository
+from app.repositories.folder_repository import FolderRepository
+from app.repositories.product_repository import ProductRepository
 from app.repositories.tenant_settings_repository import TenantSettingsRepository
-from app.schemas.catalog import AIGenerateGroupResponse
+from app.schemas.catalog import AIGenerateFolderResponse
 from app.services import storage_service
 from app.services.storage_service import (
     StorageBackend,
@@ -225,7 +225,7 @@ def _ensure_ai_draft_differs_from_siblings(
     description: str,
     used_titles: set[str],
     used_descriptions: set[str],
-    group_number: int,
+    folder_number: int,
 ) -> tuple[str, str]:
     """
     Red de seguridad local (sin llamadas extra a la IA): si por casualidad el modelo devolviera
@@ -262,7 +262,7 @@ def _ensure_ai_draft_differs_from_siblings(
                 out_desc = "\n".join(lines)
         if _normalize_text_compare(out_desc) in used_descriptions:
             alt_emojis = ["✨", "🌿", "🔹", "🖤", "🤍", "🧥"]
-            pick = alt_emojis[group_number % len(alt_emojis)]
+            pick = alt_emojis[folder_number % len(alt_emojis)]
             out_desc = f"{pick} {out_desc}".strip()[:5000]
 
     return out_title, out_desc
@@ -331,8 +331,8 @@ class AIService:
         self.db = db
         self.storage = storage or storage_service.storage_backend
         self._http_post = http_post
-        self.garments = GarmentRepository(db)
-        self.groups = PhotoGroupRepository(db)
+        self.products = ProductRepository(db)
+        self.folders = FolderRepository(db)
         self.tenant_settings = TenantSettingsRepository(db)
 
     def _get_store_prompt(self, tenant_id: str) -> str:
@@ -458,38 +458,37 @@ class AIService:
         except FileNotFoundError:
             return None
 
-    def generate_group_details(
+    def generate_folder_details(
         self,
         ctx: AuthContext,
-        group_id: str,
-    ) -> AIGenerateGroupResponse:
-        group = self.groups.get_by_id(ctx.tenant.id, group_id, include_trashed=False)
-        if group is None:
+        folder_id: str,
+    ) -> AIGenerateFolderResponse:
+        folder = self.folders.get_by_id(ctx.tenant.id, folder_id, include_trashed=False)
+        if folder is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Grupo de fotos no encontrado.",
+                detail="Carpeta no encontrada.",
             )
 
-        garment = self.garments.get_by_id(ctx.tenant.id, group.garment_id)
-        if garment is None:
+        product = self.products.get_by_id(ctx.tenant.id, folder.product_id)
+        if product is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Producto no encontrado.",
             )
 
         active_photos = sorted(
-            [p for p in (group.photos or []) if p.deleted_at is None],
+            [p for p in (folder.photos or []) if p.deleted_at is None],
             key=lambda p: (p.position, p.created_at),
         )
         if not active_photos:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Sube primero al menos una foto en este grupo para generar con IA.",
+                detail="Sube primero al menos una foto en esta carpeta para generar con IA.",
             )
 
         selected_photos = active_photos[:MAX_AI_PHOTOS_PER_REQUEST]
 
-        # Lectura en paralelo desde R2/disco cuando hay varias fotos para ahorrar segundos de red
         if len(selected_photos) == 1:
             one = self._read_photo_bytes_safe(
                 ctx.tenant.id,
@@ -514,10 +513,79 @@ class AIService:
         if not raw_loaded_photos:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="No se pudieron leer las fotos de este grupo. Vuelve a intentarlo.",
+                detail="No se pudieron leer las fotos de esta carpeta. Vuelve a intentarlo.",
             )
 
-        # Paso 1 y 2: Reducir tamaño de fotos + generar collage en memoria
+        return self._generate_from_loaded_photos(
+            ctx=ctx,
+            raw_loaded_photos=raw_loaded_photos,
+            brand_hint=product.brand,
+            size_hint=product.size,
+            product_id=product.id,
+            folder_id=folder.id,
+            folder_number=folder.folder_number,
+        )
+
+    def generate_preview_from_uploads(
+        self,
+        ctx: AuthContext,
+        raw_loaded_photos: list[tuple[bytes, str]],
+        brand_hint: Optional[str] = None,
+        size_hint: Optional[str] = None,
+        product_id: Optional[str] = None,
+        folder_id: Optional[str] = None,
+    ) -> AIGenerateFolderResponse:
+        """Genera título y descripción desde fotos recién seleccionadas antes de guardarlas."""
+        loaded = list(raw_loaded_photos[:MAX_AI_PHOTOS_PER_REQUEST])
+        folder_number = 1
+
+        if folder_id and not folder_id.startswith("draft-"):
+            folder = self.folders.get_by_id(ctx.tenant.id, folder_id, include_trashed=False)
+            if folder is not None:
+                folder_number = folder.folder_number
+                if not product_id:
+                    product_id = folder.product_id
+                remaining = MAX_AI_PHOTOS_PER_REQUEST - len(loaded)
+                if remaining > 0:
+                    active_photos = sorted(
+                        [p for p in (folder.photos or []) if p.deleted_at is None],
+                        key=lambda p: (p.position, p.created_at),
+                    )[:remaining]
+                    for p in active_photos:
+                        one = self._read_photo_bytes_safe(
+                            ctx.tenant.id,
+                            p.storage_key,
+                            p.mime_type or "image/jpeg",
+                        )
+                        if one is not None:
+                            loaded.append(one)
+
+        if not loaded:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Adjunta al menos una foto válida para generar con IA.",
+            )
+
+        return self._generate_from_loaded_photos(
+            ctx=ctx,
+            raw_loaded_photos=loaded,
+            brand_hint=brand_hint,
+            size_hint=size_hint,
+            product_id=product_id,
+            folder_id=folder_id,
+            folder_number=folder_number,
+        )
+
+    def _generate_from_loaded_photos(
+        self,
+        ctx: AuthContext,
+        raw_loaded_photos: list[tuple[bytes, str]],
+        brand_hint: Optional[str] = None,
+        size_hint: Optional[str] = None,
+        product_id: Optional[str] = None,
+        folder_id: Optional[str] = None,
+        folder_number: int = 1,
+    ) -> AIGenerateFolderResponse:
         visual_payloads, used_collage = build_ai_visual_payloads(raw_loaded_photos)
         parts: list[dict[str, Any]] = [
             {
@@ -530,17 +598,17 @@ class AIService:
         ]
 
         hints: list[str] = []
-        if garment.brand and garment.brand.strip():
-            hints.append(f"Marca anotada: {garment.brand.strip()}")
-        if garment.size and garment.size.strip():
-            hints.append(f"Talla anotada: {garment.size.strip()}")
+        if brand_hint and brand_hint.strip():
+            hints.append(f"Marca anotada: {brand_hint.strip()}")
+        if size_hint and size_hint.strip():
+            hints.append(f"Talla anotada: {size_hint.strip()}")
 
         if used_collage:
             user_prompt = (
                 f"Las {len(raw_loaded_photos)} fotos de ESTE MISMO producto individual se han unido "
                 f"en collage(s) con casillas numeradas (1 a {len(raw_loaded_photos)}). Todas las casillas "
-                "muestran distintos ángulos, detalles, medidas o etiquetas de UNA ÚNICA prenda/producto "
-                "(NO es un lote de varias prendas). Analiza todas las casillas del collage y genera el "
+                "muestran distintos ángulos, detalles, medidas o etiquetas de UNA ÚNICA unidad/producto "
+                "(NO es un lote de varios productos). Analiza todas las casillas del collage y genera el "
                 "contenido siguiendo estrictamente las reglas y el orden exigido."
             )
         else:
@@ -553,38 +621,39 @@ class AIService:
         if hints:
             user_prompt += "\nDatos ya anotados en la ficha (úsalos si coinciden con las fotos): " + " · ".join(hints)
 
-        # Consulta otros grupos activos del MISMO producto para exigir redacción única anti-detección Vinted
-        all_groups, _ = self.groups.list_for_garment(
-            tenant_id=ctx.tenant.id,
-            garment_id=garment.id,
-            include_trashed=False,
-            limit=50,
-            offset=0,
-        )
-        sibling_groups = [
-            g for g in all_groups
-            if g.id != group.id and ((g.title or "").strip() or (g.description or "").strip())
-        ]
-        used_titles = {_normalize_text_compare(g.title) for g in sibling_groups if (g.title or "").strip()}
+        sibling_folders = []
+        if product_id and not product_id.startswith("draft-"):
+            all_folders, _ = self.folders.list_for_product(
+                tenant_id=ctx.tenant.id,
+                product_id=product_id,
+                include_trashed=False,
+                limit=50,
+                offset=0,
+            )
+            sibling_folders = [
+                f for f in all_folders
+                if f.id != folder_id and ((f.title or "").strip() or (f.description or "").strip())
+            ]
+        used_titles = {_normalize_text_compare(f.title) for f in sibling_folders if (f.title or "").strip()}
         used_descriptions = {
-            _normalize_text_compare(g.description)
-            for g in sibling_groups
-            if (g.description or "").strip()
+            _normalize_text_compare(f.description)
+            for f in sibling_folders
+            if (f.description or "").strip()
         }
 
-        if sibling_groups:
+        if sibling_folders:
             anti_dup_lines = [
-                "\n\n⚠️ REGLA ANTI-DUPLICADOS VINTED (VARIACIÓN OBLIGATORIA):",
-                f"Estás redactando la variante para el Grupo {group.group_number} de un producto que YA tiene estos otros grupos:",
+                "\n\n⚠️ REGLA ANTI-DUPLICADOS (VARIACIÓN OBLIGATORIA):",
+                f"Estás redactando la variante para la Carpeta {folder_number} de un producto que YA tiene estas otras carpetas:",
             ]
-            for sib in sibling_groups[:6]:
+            for sib in sibling_folders[:6]:
                 sib_title = (sib.title or "").strip()
                 sib_desc_preview = " ".join((sib.description or "").strip().splitlines()[:3])[:220]
                 if sib_title:
-                    anti_dup_lines.append(f"- Grupo {sib.group_number} título prohibido repetir: {sib_title}")
+                    anti_dup_lines.append(f"- Carpeta {sib.folder_number} título prohibido repetir: {sib_title}")
                 if sib_desc_preview:
                     anti_dup_lines.append(
-                        f"- Grupo {sib.group_number} inicio de descripción prohibido repetir: {sib_desc_preview}"
+                        f"- Carpeta {sib.folder_number} inicio de descripción prohibido repetir: {sib_desc_preview}"
                     )
             anti_dup_lines.append(
                 "PROHIBIDO devolver el mismo título o la misma descripción. "
@@ -596,18 +665,17 @@ class AIService:
 
         parts.append({"text": user_prompt})
 
-        # Paso 3: 1 sola consulta a la IA (cero reintentos)
         store_prompt = self._get_store_prompt(ctx.tenant.id)
         raw_output = self._call_gemini_once(system_prompt=store_prompt, parts=parts)
         title, description, detected_brand, detected_size = parse_ai_listing_output(raw_output)
 
-        if sibling_groups:
+        if sibling_folders:
             title, description = _ensure_ai_draft_differs_from_siblings(
                 title=title,
                 description=description,
                 used_titles=used_titles,
                 used_descriptions=used_descriptions,
-                group_number=group.group_number,
+                folder_number=folder_number,
             )
 
         if not title and not description:
@@ -616,8 +684,7 @@ class AIService:
                 detail="No se pudo interpretar la respuesta de la IA. Vuelve a intentarlo.",
             )
 
-        # NO guardamos nada en base de datos: devolvemos únicamente el borrador para el formulario
-        return AIGenerateGroupResponse(
+        return AIGenerateFolderResponse(
             title=title,
             description=description,
             brand=detected_brand,

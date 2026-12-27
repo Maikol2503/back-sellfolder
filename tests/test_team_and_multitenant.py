@@ -142,20 +142,20 @@ def test_email_only_guest_invitations_smtp_delivery_resend_and_anti_idor(
     assert client.get("/api/photos?only_trashed=true", headers=hdr_mama_guest).status_code == 403
     assert client.get("/api/settings", headers=hdr_mama_guest).status_code == 403
     assert client.get("/api/audit", headers=hdr_mama_guest).status_code == 403
-    assert client.post("/api/garments", headers=hdr_mama_guest, json={}).status_code == 403
+    assert client.post("/api/products", headers=hdr_mama_guest, json={}).status_code == 403
 
     # Pero SÍ puede marcar como vendido un producto del espacio sin editar su código
-    prod_a = client.post("/api/garments", headers=hdr_a, json={"code": "500"}).json()
+    prod_a = client.post("/api/products", headers=hdr_a, json={"code": "500"}).json()
     assert (
         client.patch(
-            f"/api/garments/{prod_a['id']}",
+            f"/api/products/{prod_a['id']}",
             headers=hdr_mama_guest,
             json={"code": "999"},
         ).status_code
         == 403
     )
     sold_ok = client.post(
-        f"/api/garments/{prod_a['id']}/status",
+        f"/api/products/{prod_a['id']}/status",
         headers=hdr_mama_guest,
         json={"status": "sold"},
     )
@@ -181,7 +181,7 @@ def test_email_only_guest_invitations_smtp_delivery_resend_and_anti_idor(
     own_space = own_space_res.json()
     assert own_space["permissions"]["is_owner"] is True
     hdr_mama_own = _auth_header(own_space["tokens"]["access_token"])
-    assert client.get("/api/garments", headers=hdr_mama_own).json()["total"] == 0
+    assert client.get("/api/products", headers=hdr_mama_own).json()["total"] == 0
     assert client.get("/api/settings", headers=hdr_mama_own).status_code == 200
 
     # Al volver a Espacio Maikol, vuelve a tener estrictamente permisos de Invitada

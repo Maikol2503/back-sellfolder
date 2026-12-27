@@ -61,7 +61,7 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
 
     # Mamá no tiene can_create por defecto -> 403 al intentar crear prenda
     no_create = client.post(
-        "/api/garments",
+        "/api/products",
         headers=hdr_mama,
         json={"code": "1234", "name": "Camiseta azul"},
     )
@@ -69,13 +69,13 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
 
     # 1. Dueño crea prenda 1234 y 2 grupos para resubida en Vinted
     garment = client.post(
-        "/api/garments",
+        "/api/products",
         headers=hdr_a,
         json={"code": "1234", "name": "Camiseta azul Nike", "size": "M", "brand": "Nike"},
     ).json()
 
     g1 = client.post(
-        f"/api/garments/{garment['id']}/groups",
+        f"/api/products/{garment['id']}/folders",
         headers=hdr_a,
         json={
             "label": "Sesión 1",
@@ -85,7 +85,7 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
         },
     ).json()
     g2 = client.post(
-        f"/api/garments/{garment['id']}/groups",
+        f"/api/products/{garment['id']}/folders",
         headers=hdr_a,
         json={
             "label": "Sesión 2",
@@ -97,7 +97,7 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
 
     # 2. Rechaza archivo falso .php renombrado a .jpg (415)
     fake_upload = client.post(
-        f"/api/photo-groups/{g1['id']}/photos",
+        f"/api/folders/{g1['id']}/photos",
         headers=hdr_a,
         files=[("files", ("hack.jpg", b"<?php system('id'); ?>", "image/jpeg"))],
     )
@@ -108,7 +108,7 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
     assert b"PRIVATE_GPS_TAG_DATA" in raw_jpeg
 
     up_res = client.post(
-        f"/api/photo-groups/{g1['id']}/photos",
+        f"/api/folders/{g1['id']}/photos",
         headers=hdr_a,
         files=[("files", ("iphone.jpg", raw_jpeg, "image/jpeg"))],
     )
@@ -124,14 +124,14 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
         assert len(saved_img.getexif()) == 0
 
     # Verifica paginación de prendas (con cover_photo_id calculado en SQL), grupos y fotos
-    garments_page = client.get("/api/garments?limit=10&offset=0", headers=hdr_mama).json()
+    garments_page = client.get("/api/products?limit=10&offset=0", headers=hdr_mama).json()
     assert garments_page["total"] == 1
     assert garments_page["has_more"] is False
     assert garments_page["items"][0]["cover_photo_id"] == photo["id"]
-    assert garments_page["items"][0]["total_groups_count"] == 2
+    assert garments_page["items"][0]["total_folders_count"] == 2
 
     groups_page_1 = client.get(
-        f"/api/garments/{garment['id']}/groups?limit=1&offset=0",
+        f"/api/products/{garment['id']}/folders?limit=1&offset=0",
         headers=hdr_mama,
     ).json()
     assert groups_page_1["total"] == 2
@@ -139,7 +139,7 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
     assert groups_page_1["has_more"] is True
 
     groups_page_2 = client.get(
-        f"/api/garments/{garment['id']}/groups?limit=1&offset=1",
+        f"/api/products/{garment['id']}/folders?limit=1&offset=1",
         headers=hdr_mama,
     ).json()
     assert len(groups_page_2["items"]) == 1
@@ -149,31 +149,31 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
     assert photos_page["total"] == 1
     assert photos_page["items"][0]["id"] == photo["id"]
 
-    zip_res = client.get(f"/api/photo-groups/{g1['id']}/download-zip", headers=hdr_mama)
+    zip_res = client.get(f"/api/folders/{g1['id']}/download-zip", headers=hdr_mama)
     assert zip_res.status_code == 200
     with zipfile.ZipFile(io.BytesIO(zip_res.content), "r") as zf:
-        assert sorted(zf.namelist()) == ["01_1234_g1.jpg", "info_vinted.txt"]
+        assert sorted(zf.namelist()) == ["01_1234_c1.jpg", "info_producto.txt"]
 
     # Anti-IDOR: Dueño B no puede ver la foto ni descargar el ZIP ni ver auditoría ajena
     assert client.get(f"/api/photos/{photo['id']}/file", headers=hdr_b).status_code == 404
-    assert client.get(f"/api/photo-groups/{g1['id']}/download-zip", headers=hdr_b).status_code == 404
+    assert client.get(f"/api/folders/{g1['id']}/download-zip", headers=hdr_b).status_code == 404
 
     # 4. Mamá marca Grupo 1 como 'cogido' -> intento repetido devuelve 409 con el nombre de Mamá
     take_ok = client.post(
-        f"/api/photo-groups/{g1['id']}/take",
+        f"/api/folders/{g1['id']}/take",
         headers=hdr_mama,
         json={"note": "Subido en Vinted"},
     )
     assert take_ok.status_code == 200
     assert take_ok.json()["is_taken"] is True
 
-    double_take = client.post(f"/api/photo-groups/{g1['id']}/take", headers=hdr_a)
+    double_take = client.post(f"/api/folders/{g1['id']}/take", headers=hdr_a)
     assert double_take.status_code == 409
     assert "Mamá" in double_take.json()["detail"]
 
     # Si la prenda pasa a 'sold', tampoco se puede coger el Grupo 2 libre
-    client.patch(f"/api/garments/{garment['id']}", headers=hdr_a, json={"status": "sold"})
-    sold_take = client.post(f"/api/photo-groups/{g2['id']}/take", headers=hdr_mama)
+    client.patch(f"/api/products/{garment['id']}", headers=hdr_a, json={"status": "sold"})
+    sold_take = client.post(f"/api/folders/{g2['id']}/take", headers=hdr_mama)
     assert sold_take.status_code == 409
 
     # 5. Mamá (can_delete=True) puede enviar foto a papelera, pero NO borrarla definitivamente (403)
@@ -186,20 +186,20 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
     audit_res = client.get("/api/audit", headers=hdr_a)
     assert audit_res.status_code == 200
     actions = [item["action"] for item in audit_res.json()["items"]]
-    assert "PHOTO_GROUP_TAKEN" in actions
-    assert "PHOTO_GROUP_ZIP_DOWNLOADED" in actions
+    assert "FOLDER_TAKEN" in actions
+    assert "FOLDER_ZIP_DOWNLOADED" in actions
     assert "PHOTO_PERMANENTLY_DELETED" in actions
 
     # 7. Subida rápida solo fotos sin SKU -> code queda None (no se autogenera nada) y permite varias prendas sin SKU
-    no_sku_1 = client.post("/api/garments", headers=hdr_a, json={})
-    no_sku_2 = client.post("/api/garments", headers=hdr_a, json={})
+    no_sku_1 = client.post("/api/products", headers=hdr_a, json={})
+    no_sku_2 = client.post("/api/products", headers=hdr_a, json={})
     assert no_sku_1.status_code == 201 and no_sku_2.status_code == 201
     assert no_sku_1.json()["code"] is None
     assert no_sku_2.json()["code"] is None
     assert no_sku_1.json()["name"] is None
 
     auto_group = client.post(
-        f"/api/garments/{no_sku_1.json()['id']}/groups",
+        f"/api/products/{no_sku_1.json()['id']}/folders",
         headers=hdr_a,
         json={},
     )
@@ -209,37 +209,37 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
 
     # 8. Fotos sueltas en la carpeta de la prenda y moverlas a subcarpeta (estilo Windows carpetas)
     loose_up = client.post(
-        f"/api/garments/{no_sku_1.json()['id']}/photos",
+        f"/api/products/{no_sku_1.json()['id']}/photos",
         headers=hdr_a,
         files=[("files", ("suelta.jpg", raw_jpeg, "image/jpeg"))],
     )
     assert loose_up.status_code == 201
     loose_photo = loose_up.json()[0]
-    assert loose_photo["group_id"] is None
+    assert loose_photo["folder_id"] is None
 
     # Mover foto suelta hacia la subcarpeta auto_group
     moved_in = client.post(
         "/api/photos/move",
         headers=hdr_a,
         json={
-            "garment_id": no_sku_1.json()["id"],
+            "product_id": no_sku_1.json()["id"],
             "photo_ids": [loose_photo["id"]],
-            "target_group_id": auto_group.json()["id"],
+            "target_folder_id": auto_group.json()["id"],
         },
     )
     assert moved_in.status_code == 200
-    assert moved_in.json()[0]["group_id"] == auto_group.json()["id"]
+    assert moved_in.json()[0]["folder_id"] == auto_group.json()["id"]
 
-    # Mover foto de vuelta a fotos sueltas (target_group_id = null)
+    # Mover foto de vuelta a fotos sueltas (target_folder_id = null)
     moved_out = client.post(
         "/api/photos/move",
         headers=hdr_a,
         json={
-            "garment_id": no_sku_1.json()["id"],
+            "product_id": no_sku_1.json()["id"],
             "photo_ids": [loose_photo["id"]],
-            "target_group_id": None,
+            "target_folder_id": None,
         },
     )
     assert moved_out.status_code == 200
-    assert moved_out.json()[0]["group_id"] is None
+    assert moved_out.json()[0]["folder_id"] is None
 

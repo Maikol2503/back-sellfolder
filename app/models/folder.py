@@ -9,30 +9,29 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, SoftDeleteMixin, TimestampMixin
 
 
-class PhotoGroup(Base, TimestampMixin, SoftDeleteMixin):
-    """Grupo/colección de fotos de una prenda (con título, descripción y precio únicos para resubidas en Vinted)."""
+class Folder(Base, TimestampMixin, SoftDeleteMixin):
+    """Carpeta de un producto (con archivos/fotos, título, descripción y precio únicos para publicar)."""
 
-    __tablename__ = "photo_groups"
+    __tablename__ = "folders"
 
     id: Mapped[str] = mapped_column(
         String(36),
         primary_key=True,
         default=lambda: str(uuid.uuid4()),
     )
-    # Defensa en profundidad: guardamos tenant_id también en photo_groups para aislamiento directo
     tenant_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("tenants.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
     )
-    garment_id: Mapped[str] = mapped_column(
+    product_id: Mapped[str] = mapped_column(
         String(36),
-        ForeignKey("garments.id", ondelete="CASCADE"),
+        ForeignKey("products.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
     )
-    group_number: Mapped[int] = mapped_column(
+    folder_number: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
     )
@@ -41,7 +40,6 @@ class PhotoGroup(Base, TimestampMixin, SoftDeleteMixin):
         nullable=True,
     )
 
-    # Datos específicos de esta variante para copiar y pegar en Vinted
     title: Mapped[str] = mapped_column(
         String(180),
         nullable=False,
@@ -55,7 +53,6 @@ class PhotoGroup(Base, TimestampMixin, SoftDeleteMixin):
         nullable=False,
     )
 
-    # Check de 'ya cogido / usado' con auditoría de quién y cuándo
     is_taken: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -83,7 +80,6 @@ class PhotoGroup(Base, TimestampMixin, SoftDeleteMixin):
         nullable=False,
     )
 
-    # Check de 'ya publicado en plataforma de venta' (Vinted, Wallapop, etc.)
     is_published: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -102,10 +98,10 @@ class PhotoGroup(Base, TimestampMixin, SoftDeleteMixin):
         nullable=True,
     )
 
-    garment = relationship("Garment", back_populates="photo_groups")
+    product = relationship("Product", back_populates="folders")
     taken_by_user = relationship("User", foreign_keys=[taken_by_user_id])
     photos = relationship(
         "Photo",
-        back_populates="group",
+        back_populates="folder",
         cascade="all, delete-orphan",
     )
