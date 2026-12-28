@@ -15,6 +15,7 @@ from app.core.image_security import (
     sanitize_display_filename,
 )
 from app.models.audit_log import AuditLog
+from app.models.email_verification import EmailVerification
 from app.models.folder import Folder
 from app.models.notification import Notification
 from app.models.photo import Photo
@@ -24,6 +25,7 @@ from app.models.tenant import Tenant
 from app.models.tenant_invitation import TenantInvitation
 from app.models.tenant_member import TenantMember
 from app.models.tenant_settings import TenantSettings
+from app.models.user import User
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.tenant_repository import TenantRepository
 from app.repositories.tenant_settings_repository import TenantSettingsRepository
@@ -269,6 +271,12 @@ class SettingsService:
                 tenant=next_membership.tenant,
                 membership=next_membership,
             )
+        else:
+            # Si era su último espacio, eliminamos también su usuario para permitir un nuevo registro limpio
+            self.db.execute(delete(RefreshToken).where(RefreshToken.user_id == ctx.user.id))
+            self.db.execute(delete(Notification).where(Notification.recipient_user_id == ctx.user.id))
+            self.db.execute(delete(EmailVerification).where(EmailVerification.email == ctx.user.email))
+            self.db.execute(delete(User).where(User.id == ctx.user.id))
 
         self.db.commit()
 

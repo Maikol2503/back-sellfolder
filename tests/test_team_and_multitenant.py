@@ -17,6 +17,7 @@ def test_email_only_guest_invitations_smtp_delivery_resend_and_anti_idor(
 ) -> None:
     sent_messages: list[EmailMessage] = []
 
+    monkeypatch.setattr(settings, "RESEND_API_KEY", None)
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.gmail.com")
     monkeypatch.setattr(settings, "SMTP_USER", "notificaciones@gmail.com")
     monkeypatch.setattr(settings, "SMTP_PASSWORD", "abcd efgh ijkl mnop")
