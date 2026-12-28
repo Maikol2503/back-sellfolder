@@ -8,6 +8,8 @@ import smtplib
 import ssl
 from typing import Optional
 
+import httpx
+
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,94 @@ def _deliver_smtp_message(msg: EmailMessage) -> None:
                 server.ehlo()
             server.login(user, password)
             server.send_message(msg)
+
+
+def _deliver_resend_message(
+    *,
+    sender_header: str,
+    to_email: str,
+    subject: str,
+    plain_body: str,
+    html_body: str,
+) -> None:
+    """Envía un correo usando la API HTTPS de Resend (puerto 443)."""
+    api_key = (settings.RESEND_API_KEY or "").strip()
+    response = httpx.post(
+        "https://api.resend.com/emails",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "from": sender_header,
+            "to": [to_email],
+            "subject": subject,
+            "html": html_body,
+            "text": plain_body,
+        },
+        timeout=settings.SMTP_TIMEOUT_SECONDS,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(f"Resend API {response.status_code}: {response.text[:300]}")
+
+
+def _send_email_message(
+    *,
+    to_email: str,
+    subject: str,
+    plain_body: str,
+    html_body: str,
+    unconfigured_note: str,
+    failure_note: str,
+    dev_preview_log: str,
+) -> EmailDeliveryResult:
+    """Prioriza Resend (HTTPS 443) si está configurado y mantiene SMTP como fallback local."""
+    clean_to = to_email.strip().lower()
+    sender_email = (
+        settings.SMTP_FROM_EMAIL or settings.SMTP_USER or "noreply@sellfolder.com"
+    ).strip()
+    sender_name = settings.SMTP_FROM_NAME.strip() or "SellFolder"
+    sender_header = formataddr((sender_name, sender_email))
+
+    if settings.resend_configured:
+        try:
+            _deliver_resend_message(
+                sender_header=sender_header,
+                to_email=clean_to,
+                subject=subject,
+                plain_body=plain_body,
+                html_body=html_body,
+            )
+            return EmailDeliveryResult(sent=True, provider="resend", note=None)
+        except Exception as exc:
+            logger.error("Error enviando correo vía Resend a %s: %s", clean_to, exc)
+            return EmailDeliveryResult(sent=False, provider="resend", note=failure_note)
+
+    if not settings.smtp_configured:
+        if settings.ENVIRONMENT == "development":
+            logger.warning(dev_preview_log)
+        return EmailDeliveryResult(
+            sent=False,
+            provider="unconfigured",
+            note=unconfigured_note,
+        )
+
+    sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else "sellfolder.com"
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender_header
+    msg["To"] = clean_to
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=sender_domain)
+    msg.set_content(plain_body)
+    msg.add_alternative(html_body, subtype="html")
+
+    try:
+        _deliver_smtp_message(msg)
+        return EmailDeliveryResult(sent=True, provider="smtp", note=None)
+    except Exception as exc:
+        logger.error("Error enviando correo SMTP a %s: %s", clean_to, exc)
+        return EmailDeliveryResult(sent=False, provider="smtp", note=failure_note)
 
 
 def send_guest_invitation_email(
@@ -141,46 +231,24 @@ def send_guest_invitation_email(
   </body>
 </html>"""
 
-    sender_email = (settings.SMTP_FROM_EMAIL or settings.SMTP_USER or "noreply@sellfolder.com").strip()
-    sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else "sellfolder.com"
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = formataddr((settings.SMTP_FROM_NAME.strip() or "SellFolder", sender_email))
-    msg["To"] = to_email.strip().lower()
-    msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=sender_domain)
-    msg.set_content(plain_body)
-    msg.add_alternative(html_body, subtype="html")
-
-    if not settings.smtp_configured:
-        if settings.ENVIRONMENT == "development":
-            logger.warning(
-                "Falta SMTP_PASSWORD en .env. Vista previa local de correo para <%s> -> %s",
-                to_email,
-                action_url,
-            )
-        return EmailDeliveryResult(
-            sent=False,
-            provider="unconfigured",
-            note=(
-                "Invitación guardada. Añade la contraseña del correo noreply@sellfolder.com "
-                "en SMTP_PASSWORD dentro de back/.env para que los correos salgan automáticamente."
-            ),
-        )
-
-    try:
-        _deliver_smtp_message(msg)
-        return EmailDeliveryResult(sent=True, provider="smtp", note=None)
-    except Exception as exc:
-        logger.error("Error enviando correo SMTP de invitación a %s: %s", to_email, exc)
-        return EmailDeliveryResult(
-            sent=False,
-            provider="smtp",
-            note=(
-                "La invitación quedó registrada, pero falló el envío SMTP. "
-                "Verifica SMTP_USER y tu contraseña de aplicación en back/.env y pulsa 'Reenviar correo'."
-            ),
-        )
+    return _send_email_message(
+        to_email=to_email,
+        subject=subject,
+        plain_body=plain_body,
+        html_body=html_body,
+        unconfigured_note=(
+            "Invitación guardada. Añade RESEND_API_KEY o la contraseña de correo "
+            "en SMTP_PASSWORD dentro de back/.env para que los correos salgan automáticamente."
+        ),
+        failure_note=(
+            "La invitación quedó registrada, pero falló el envío de correo. "
+            "Verifica RESEND_API_KEY o la configuración SMTP y pulsa 'Reenviar correo'."
+        ),
+        dev_preview_log=(
+            f"Falta RESEND_API_KEY/SMTP_PASSWORD en .env. Vista previa local de correo para "
+            f"<{to_email}> -> {action_url}"
+        ),
+    )
 
 
 def send_registration_verification_email(
@@ -247,37 +315,15 @@ def send_registration_verification_email(
   </body>
 </html>"""
 
-    sender_email = (settings.SMTP_FROM_EMAIL or settings.SMTP_USER or "noreply@sellfolder.com").strip()
-    sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else "sellfolder.com"
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = formataddr((settings.SMTP_FROM_NAME.strip() or "SellFolder", sender_email))
-    msg["To"] = to_email.strip().lower()
-    msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=sender_domain)
-    msg.set_content(plain_body)
-    msg.add_alternative(html_body, subtype="html")
-
-    if not settings.smtp_configured:
-        if settings.ENVIRONMENT == "development":
-            logger.warning(
-                "Falta SMTP_PASSWORD en .env. Código de verificación local para <%s>: %s",
-                to_email,
-                code,
-            )
-        return EmailDeliveryResult(
-            sent=False,
-            provider="unconfigured",
-            note="SMTP no configurado.",
-        )
-
-    try:
-        _deliver_smtp_message(msg)
-        return EmailDeliveryResult(sent=True, provider="smtp", note=None)
-    except Exception as exc:
-        logger.error("Error enviando código SMTP de verificación a %s: %s", to_email, exc)
-        return EmailDeliveryResult(
-            sent=False,
-            provider="smtp",
-            note="No se pudo enviar el correo de verificación.",
-        )
+    return _send_email_message(
+        to_email=to_email,
+        subject=subject,
+        plain_body=plain_body,
+        html_body=html_body,
+        unconfigured_note="Correo no configurado.",
+        failure_note="No se pudo enviar el correo de verificación.",
+        dev_preview_log=(
+            f"Falta RESEND_API_KEY/SMTP_PASSWORD en .env. Código de verificación local para "
+            f"<{to_email}>: {code}"
+        ),
+    )

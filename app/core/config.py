@@ -61,7 +61,8 @@ class Settings(BaseSettings):
     def google_oauth_enabled(self) -> bool:
         return bool(self.GOOGLE_CLIENT_ID and self.GOOGLE_CLIENT_ID.strip())
 
-    # Correo saliente corporativo SMTP (Hostinger: smtp.hostinger.com:465 SSL)
+    # Correo saliente: API HTTPS de Resend en producción y SMTP como fallback en local
+    RESEND_API_KEY: Optional[str] = None
     SMTP_HOST: str = "smtp.hostinger.com"
     SMTP_PORT: int = Field(default=465, ge=1, le=65535)
     SMTP_USER: Optional[str] = None
@@ -71,6 +72,10 @@ class Settings(BaseSettings):
     SMTP_STARTTLS: bool = False
     SMTP_SSL: bool = True
     SMTP_TIMEOUT_SECONDS: int = Field(default=12, ge=3, le=60)
+
+    @property
+    def resend_configured(self) -> bool:
+        return bool(self.RESEND_API_KEY and self.RESEND_API_KEY.strip())
 
     @property
     def smtp_configured(self) -> bool:

@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.core.config import settings
-from app.services import auth_service, google_oauth_service
+from app.services import auth_service, email_service, google_oauth_service
 from app.services.email_service import EmailDeliveryResult
 
 
@@ -328,3 +328,57 @@ def test_three_step_registration_email_code_and_workspace_resume(
         )
         assert after.status_code == 200
         assert after.json()["valid"] is False
+
+
+def test_email_delivery_uses_resend_when_configured_and_smtp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_resend: list[dict[str, Any]] = []
+
+    class DummyResponse:
+        status_code = 200
+        text = '{"id":"re_123"}'
+
+    def fake_httpx_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: int) -> DummyResponse:
+        captured_resend.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return DummyResponse()
+
+    monkeypatch.setattr(email_service.httpx, "post", fake_httpx_post)
+    monkeypatch.setattr(settings, "RESEND_API_KEY", "re_test_key_123")
+    monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "noreply@sellfolder.com")
+    monkeypatch.setattr(settings, "SMTP_FROM_NAME", "SellFolder")
+
+    res = email_service.send_guest_invitation_email(
+        to_email="invitado@example.com",
+        guest_name="Laura",
+        inviter_name="Maikol",
+        workspace_name="Tienda",
+        action_url="https://sellfolder.com/invite/abc",
+    )
+    assert res.sent is True
+    assert res.provider == "resend"
+    assert len(captured_resend) == 1
+    assert captured_resend[0]["url"] == "https://api.resend.com/emails"
+    assert captured_resend[0]["headers"]["Authorization"] == "Bearer re_test_key_123"
+    assert captured_resend[0]["json"]["from"] == "SellFolder <noreply@sellfolder.com>"
+    assert "https://sellfolder.com/invite/abc" in captured_resend[0]["json"]["html"]
+
+    # Sin RESEND_API_KEY -> usa SMTP como fallback
+    smtp_called: list[str] = []
+    monkeypatch.setattr(settings, "RESEND_API_KEY", None)
+    monkeypatch.setattr(settings, "SMTP_USER", "noreply@sellfolder.com")
+    monkeypatch.setattr(settings, "SMTP_PASSWORD", "app-password")
+    monkeypatch.setattr(
+        email_service,
+        "_deliver_smtp_message",
+        lambda msg: smtp_called.append(msg["To"]),
+    )
+
+    fallback = email_service.send_registration_verification_email(
+        to_email="local@example.com",
+        first_name="Maikol",
+        code="654321",
+    )
+    assert fallback.sent is True
+    assert fallback.provider == "smtp"
+    assert smtp_called == ["local@example.com"]
