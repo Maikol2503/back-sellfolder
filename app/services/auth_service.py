@@ -21,6 +21,7 @@ from app.models.tenant import Tenant
 from app.models.tenant_member import TenantMember
 from app.models.user import User
 from app.repositories.audit_repository import AuditRepository
+from app.repositories.email_verification_repository import EmailVerificationRepository
 from app.repositories.invitation_repository import InvitationRepository
 from app.repositories.refresh_token_repository import RefreshTokenRepository
 from app.repositories.tenant_repository import TenantRepository
@@ -35,15 +36,25 @@ from app.schemas.auth import (
     MembershipSummaryRead,
     MeResponse,
     PermissionsRead,
+    RegisterCompleteWorkspaceRequest,
     RegisterOwnerRequest,
+    RegisterResumeStatusResponse,
+    RegisterStartRequest,
+    RegisterStartResponse,
+    RegisterVerifyCodeRequest,
+    RegisterVerifyCodeResponse,
     TenantRead,
     TokenPairRead,
     UserRead,
 )
+from app.services.email_service import send_registration_verification_email
 from app.services.google_oauth_service import verify_google_oauth_payload
 
 MAX_FAILED_LOGIN_ATTEMPTS = 5
 ACCOUNT_LOCKOUT_MINUTES = 15
+VERIFICATION_CODE_EXPIRE_MINUTES = 10
+MAX_VERIFICATION_CODE_ATTEMPTS = 5
+WORKSPACE_SETUP_EXPIRE_DAYS = 7
 
 
 class AuthService:
@@ -53,6 +64,7 @@ class AuthService:
         self.tenants = TenantRepository(db)
         self.invitations = InvitationRepository(db)
         self.refresh_tokens = RefreshTokenRepository(db)
+        self.email_verifications = EmailVerificationRepository(db)
         self.audit = AuditRepository(db)
 
     def _issue_tokens(
@@ -262,6 +274,259 @@ class AuthService:
         self.db.commit()
         return self._build_auth_response(tokens, user, tenant, membership)
 
+    def _issue_workspace_setup_token_for_user(self, user: User, now: datetime) -> str:
+        raw_setup, setup_hash = generate_opaque_token()
+        self.email_verifications.create(
+            email=user.email,
+            full_name=user.full_name,
+            password_hash=user.password_hash,
+            code_hash=hash_token("verified"),
+            expires_at=now,
+            verified_at=now,
+            setup_token_hash=setup_hash,
+            setup_expires_at=now + timedelta(days=WORKSPACE_SETUP_EXPIRE_DAYS),
+        )
+        return raw_setup
+
+    def start_registration(
+        self,
+        payload: RegisterStartRequest,
+        ip_address: Optional[str] = None,
+    ) -> RegisterStartResponse:
+        now = datetime.now(timezone.utc)
+        normalized_email = payload.email.strip().lower()
+        full_name = f"{payload.first_name.strip()} {payload.last_name.strip()}".strip()
+        existing = self.users.get_by_email(normalized_email)
+
+        if existing is not None:
+            if existing.locked_until is not None and ensure_utc(existing.locked_until) > now:
+                raise HTTPException(
+                    status_code=status.HTTP_423_LOCKED,
+                    detail="Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intenta en unos minutos.",
+                )
+            if not verify_password(payload.password, existing.password_hash):
+                existing.failed_login_attempts += 1
+                if existing.failed_login_attempts >= MAX_FAILED_LOGIN_ATTEMPTS:
+                    existing.locked_until = now + timedelta(minutes=ACCOUNT_LOCKOUT_MINUTES)
+                    existing.failed_login_attempts = 0
+                self.db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Ya existe una cuenta con este correo. Si es tuya, inicia sesión "
+                        "o introduce tu contraseña actual para crear un espacio nuevo."
+                    ),
+                )
+            if not existing.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Tu cuenta está desactivada.",
+                )
+            existing.failed_login_attempts = 0
+            existing.locked_until = None
+
+            # Si ya había verificado su correo antes pero se salió sin poner nombre a su espacio, retoma directo
+            memberships = self.tenants.list_active_memberships_for_user(existing.id)
+            if not memberships:
+                raw_setup = self._issue_workspace_setup_token_for_user(existing, now)
+                self.db.commit()
+                first_part = existing.full_name.split()[0] if existing.full_name.strip() else payload.first_name
+                return RegisterStartResponse(
+                    status="needs_workspace",
+                    email=existing.email,
+                    full_name=existing.full_name,
+                    expires_in_seconds=0,
+                    setup_token=raw_setup,
+                    suggested_store_name=first_part,
+                )
+            pwd_hash = existing.password_hash
+        else:
+            pwd_hash = hash_password(payload.password)
+
+        raw_code = f"{secrets.randbelow(1_000_000):06d}"
+        expires_at = now + timedelta(minutes=VERIFICATION_CODE_EXPIRE_MINUTES)
+        self.email_verifications.create(
+            email=normalized_email,
+            full_name=full_name,
+            password_hash=pwd_hash,
+            code_hash=hash_token(raw_code),
+            expires_at=expires_at,
+        )
+
+        delivery = send_registration_verification_email(
+            to_email=normalized_email,
+            first_name=payload.first_name.strip(),
+            code=raw_code,
+            expires_minutes=VERIFICATION_CODE_EXPIRE_MINUTES,
+        )
+        if not delivery.sent and not (
+            settings.ENVIRONMENT == "development" and delivery.provider == "unconfigured"
+        ):
+            self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No se pudo enviar el código de verificación a tu correo. Inténtalo de nuevo.",
+            )
+
+        self.audit.log(
+            action="REGISTER_CODE_SENT",
+            details={"email": normalized_email},
+            ip_address=ip_address,
+        )
+        self.db.commit()
+        return RegisterStartResponse(
+            status="code_sent",
+            email=normalized_email,
+            full_name=full_name,
+            expires_in_seconds=VERIFICATION_CODE_EXPIRE_MINUTES * 60,
+        )
+
+    def verify_registration_code(
+        self,
+        payload: RegisterVerifyCodeRequest,
+        ip_address: Optional[str] = None,
+    ) -> RegisterVerifyCodeResponse:
+        now = datetime.now(timezone.utc)
+        normalized_email = payload.email.strip().lower()
+        record = self.email_verifications.get_latest_pending_code_for_email(normalized_email)
+
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No hay ningún código pendiente para este correo. Solicita uno nuevo.",
+            )
+
+        if ensure_utc(record.expires_at) <= now:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="El código ha expirado. Pulsa 'Reenviar código' para recibir uno nuevo.",
+            )
+
+        if record.attempts >= MAX_VERIFICATION_CODE_ATTEMPTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Demasiados intentos incorrectos. Solicita un nuevo código.",
+            )
+
+        incoming_hash = hash_token(payload.code)
+        if not secrets.compare_digest(incoming_hash, record.code_hash):
+            record.attempts += 1
+            self.db.commit()
+            remaining = max(0, MAX_VERIFICATION_CODE_ATTEMPTS - record.attempts)
+            if remaining == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Superaste los intentos permitidos. Solicita un nuevo código.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Código incorrecto. Te quedan {remaining} intento(s).",
+            )
+
+        # Código válido: crear la cuenta del usuario de inmediato (aún sin espacio) para que si cierra
+        # la ventana pueda retomar directamente en "Ponle nombre a tu espacio de trabajo"
+        user = self.users.get_by_email(normalized_email)
+        if user is None:
+            user = self.users.create(
+                email=normalized_email,
+                password_hash=record.password_hash,
+                full_name=record.full_name,
+            )
+
+        raw_setup, setup_hash = generate_opaque_token()
+        record.verified_at = now
+        record.setup_token_hash = setup_hash
+        record.setup_expires_at = now + timedelta(days=WORKSPACE_SETUP_EXPIRE_DAYS)
+
+        self.audit.log(
+            action="REGISTER_EMAIL_VERIFIED",
+            user_id=user.id,
+            details={"email": user.email},
+            ip_address=ip_address,
+        )
+        self.db.commit()
+        suggested = user.full_name.split()[0] if user.full_name.strip() else ""
+        return RegisterVerifyCodeResponse(
+            setup_token=raw_setup,
+            email=user.email,
+            full_name=user.full_name,
+            suggested_store_name=suggested or None,
+        )
+
+    def get_registration_resume_status(self, raw_setup_token: str) -> RegisterResumeStatusResponse:
+        now = datetime.now(timezone.utc)
+        token_hash = hash_token(raw_setup_token.strip())
+        record = self.email_verifications.get_by_setup_token_hash(token_hash)
+        if record is None or record.setup_expires_at is None or ensure_utc(record.setup_expires_at) <= now:
+            return RegisterResumeStatusResponse(valid=False)
+
+        user = self.users.get_by_email(record.email)
+        if user is None or not user.is_active:
+            return RegisterResumeStatusResponse(valid=False)
+
+        suggested = user.full_name.split()[0] if user.full_name.strip() else ""
+        return RegisterResumeStatusResponse(
+            valid=True,
+            email=user.email,
+            full_name=user.full_name,
+            suggested_store_name=suggested or None,
+        )
+
+    def complete_registration_workspace(
+        self,
+        payload: RegisterCompleteWorkspaceRequest,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> AuthResponse:
+        now = datetime.now(timezone.utc)
+        token_hash = hash_token(payload.setup_token.strip())
+        record = self.email_verifications.get_by_setup_token_hash(token_hash)
+        if record is None or record.setup_expires_at is None or ensure_utc(record.setup_expires_at) <= now:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Tu sesión de creación de espacio caducó. Inicia sesión con tu correo y contraseña para continuar.",
+            )
+
+        user = self.users.get_by_email(record.email)
+        if user is None:
+            user = self.users.create(
+                email=record.email,
+                password_hash=record.password_hash,
+                full_name=record.full_name,
+            )
+        elif not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tu cuenta está desactivada.",
+            )
+
+        record.completed_at = now
+        self.email_verifications.mark_all_completed_for_email(record.email, now)
+        user.last_login_at = now
+        self._claim_pending_email_invitations_for_user(user, now)
+
+        tenant, membership = self.tenants.create_tenant_with_owner(
+            name=payload.store_name,
+            owner_id=user.id,
+        )
+        tokens = self._issue_tokens(
+            user=user,
+            tenant=tenant,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        self.audit.log(
+            action="REGISTER_OWNER",
+            tenant_id=tenant.id,
+            user_id=user.id,
+            entity_type="tenant",
+            entity_id=tenant.id,
+            details={"store_name": tenant.name},
+            ip_address=ip_address,
+        )
+        self.db.commit()
+        return self._build_auth_response(tokens, user, tenant, membership)
+
     def create_own_store(
         self,
         ctx: AuthContext,
@@ -362,10 +627,19 @@ class AuthService:
         self._claim_pending_email_invitations_for_user(user, now)
         memberships = self.tenants.list_active_memberships_for_user(user.id)
         if not memberships:
+            raw_setup = self._issue_workspace_setup_token_for_user(user, now)
             self.db.commit()
+            suggested = user.full_name.split()[0] if user.full_name.strip() else ""
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="No perteneces a ningún espacio activo.",
+                status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+                detail={
+                    "code": "NEEDS_WORKSPACE_SETUP",
+                    "message": "Tu cuenta está verificada. Ponle un nombre a tu espacio de trabajo para entrar.",
+                    "setup_token": raw_setup,
+                    "email": user.email,
+                    "full_name": user.full_name,
+                    "suggested_store_name": suggested or None,
+                },
             )
 
         selected_membership: Optional[TenantMember] = None

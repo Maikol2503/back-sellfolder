@@ -181,3 +181,103 @@ def send_guest_invitation_email(
                 "Verifica SMTP_USER y tu contraseña de aplicación en back/.env y pulsa 'Reenviar correo'."
             ),
         )
+
+
+def send_registration_verification_email(
+    *,
+    to_email: str,
+    first_name: str,
+    code: str,
+    expires_minutes: int = 10,
+) -> EmailDeliveryResult:
+    """Envía el código numérico de 6 dígitos para verificar el correo durante el registro."""
+    clean_name = first_name.strip()
+    greeting_plain = f"Hola {clean_name}," if clean_name else "Hola,"
+    greeting_html = f"Hola <strong>{html.escape(clean_name)}</strong>," if clean_name else "Hola,"
+    safe_code = html.escape(code.strip())
+
+    subject = f"{code} es tu código de verificación de SellFolder"
+    plain_body = (
+        f"{greeting_plain}\n\n"
+        f"Tu código de verificación para crear tu cuenta en SellFolder es:\n\n"
+        f"    {code}\n\n"
+        f"Este código caduca en {expires_minutes} minutos.\n\n"
+        "Si no solicitaste este código, puedes ignorar este correo.\n"
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html lang="es">
+  <body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:480px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:32px 28px;">
+            <tr>
+              <td style="padding-bottom:18px;">
+                <div style="display:inline-block;width:38px;height:38px;line-height:38px;text-align:center;border-radius:10px;background:#0f172a;color:#ffffff;font-weight:800;font-size:14px;">SF</div>
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:20px;font-weight:700;color:#0f172a;padding-bottom:10px;">
+                Verifica tu correo electrónico
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:15px;line-height:1.6;color:#334155;padding-bottom:20px;">
+                {greeting_html}<br><br>
+                Introduce este código de 6 dígitos en SellFolder para continuar con el registro:
+              </td>
+            </tr>
+            <tr>
+              <td align="center" style="padding-bottom:22px;">
+                <div style="display:inline-block;letter-spacing:8px;font-size:28px;font-weight:800;color:#0f172a;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:12px;padding:14px 26px;">
+                  {safe_code}
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:13px;line-height:1.5;color:#64748b;border-top:1px solid #f1f5f9;padding-top:16px;">
+                ⏱ Este código caduca en <strong>{expires_minutes} minutos</strong>. Si no solicitaste este registro, puedes ignorar este mensaje.
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>"""
+
+    sender_email = (settings.SMTP_FROM_EMAIL or settings.SMTP_USER or "noreply@sellfolder.com").strip()
+    sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else "sellfolder.com"
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = formataddr((settings.SMTP_FROM_NAME.strip() or "SellFolder", sender_email))
+    msg["To"] = to_email.strip().lower()
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=sender_domain)
+    msg.set_content(plain_body)
+    msg.add_alternative(html_body, subtype="html")
+
+    if not settings.smtp_configured:
+        if settings.ENVIRONMENT == "development":
+            logger.warning(
+                "Falta SMTP_PASSWORD en .env. Código de verificación local para <%s>: %s",
+                to_email,
+                code,
+            )
+        return EmailDeliveryResult(
+            sent=False,
+            provider="unconfigured",
+            note="SMTP no configurado.",
+        )
+
+    try:
+        _deliver_smtp_message(msg)
+        return EmailDeliveryResult(sent=True, provider="smtp", note=None)
+    except Exception as exc:
+        logger.error("Error enviando código SMTP de verificación a %s: %s", to_email, exc)
+        return EmailDeliveryResult(
+            sent=False,
+            provider="smtp",
+            note="No se pudo enviar el correo de verificación.",
+        )

@@ -4,7 +4,8 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.core.config import settings
-from app.services import google_oauth_service
+from app.services import auth_service, google_oauth_service
+from app.services.email_service import EmailDeliveryResult
 
 
 def test_security_headers_and_health(client: TestClient) -> None:
@@ -205,3 +206,125 @@ def test_google_oauth_login_register_and_guest_onboarding(
     assert luis_auth["permissions"]["can_view"] is True
     assert luis_auth["permissions"]["can_take"] is True
     assert luis_auth["permissions"]["can_delete"] is False
+
+
+def test_three_step_registration_email_code_and_workspace_resume(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent_codes: list[tuple[str, str]] = []
+
+    def fake_send_code(
+        *,
+        to_email: str,
+        first_name: str,
+        code: str,
+        expires_minutes: int = 10,
+    ) -> EmailDeliveryResult:
+        assert first_name == "Maikol"
+        assert expires_minutes == 10
+        sent_codes.append((to_email, code))
+        return EmailDeliveryResult(sent=True, provider="smtp")
+
+    monkeypatch.setattr(
+        auth_service,
+        "send_registration_verification_email",
+        fake_send_code,
+    )
+
+    # Paso 1: Nombre, apellido, correo y contraseña -> envía código con expiración
+    start = client.post(
+        "/api/auth/register/start",
+        json={
+            "first_name": "Maikol",
+            "last_name": "Pérez",
+            "email": "Nuevo.Vendedor@Example.com",
+            "password": "Password123",
+        },
+    )
+    assert start.status_code == 200
+    start_data = start.json()
+    assert start_data["status"] == "code_sent"
+    assert start_data["email"] == "nuevo.vendedor@example.com"
+    assert start_data["full_name"] == "Maikol Pérez"
+    assert start_data["expires_in_seconds"] == 600
+    assert len(sent_codes) == 1
+    sent_email, sent_code = sent_codes[0]
+    assert sent_email == "nuevo.vendedor@example.com"
+    assert len(sent_code) == 6 and sent_code.isdigit()
+
+    # Código incorrecto descuenta intento
+    wrong_code = "000000" if sent_code != "000000" else "999999"
+    bad_verify = client.post(
+        "/api/auth/register/verify-code",
+        json={"email": "nuevo.vendedor@example.com", "code": wrong_code},
+    )
+    assert bad_verify.status_code == 400
+    assert "4 intento" in bad_verify.json()["detail"]
+
+    # Paso 2: Código correcto -> verifica usuario y emite setup_token
+    ok_verify = client.post(
+        "/api/auth/register/verify-code",
+        json={"email": "nuevo.vendedor@example.com", "code": sent_code},
+    )
+    assert ok_verify.status_code == 200
+    verify_data = ok_verify.json()
+    first_setup_token = verify_data["setup_token"]
+    assert verify_data["full_name"] == "Maikol Pérez"
+    assert verify_data["suggested_store_name"] == "Maikol"
+
+    # Si el usuario cierra o recarga sin poner nombre a su espacio:
+    # A) Mismo navegador consulta resume-status -> abre directo en poner nombre de espacio
+    resume = client.post(
+        "/api/auth/register/resume-status",
+        json={"setup_token": first_setup_token},
+    )
+    assert resume.status_code == 200
+    assert resume.json()["valid"] is True
+    assert resume.json()["email"] == "nuevo.vendedor@example.com"
+
+    # B) Si vuelve a entrar por login con su correo y contraseña -> 428 NEEDS_WORKSPACE_SETUP
+    login_resume = client.post(
+        "/api/auth/login",
+        json={"email": "nuevo.vendedor@example.com", "password": "Password123"},
+    )
+    assert login_resume.status_code == 428
+    login_detail = login_resume.json()["detail"]
+    assert login_detail["code"] == "NEEDS_WORKSPACE_SETUP"
+    second_setup_token = login_detail["setup_token"]
+
+    # C) Si vuelve a intentar registrarse con su correo y contraseña -> salta directo a needs_workspace
+    reg_resume = client.post(
+        "/api/auth/register/start",
+        json={
+            "first_name": "Maikol",
+            "last_name": "Pérez",
+            "email": "nuevo.vendedor@example.com",
+            "password": "Password123",
+        },
+    )
+    assert reg_resume.status_code == 200
+    assert reg_resume.json()["status"] == "needs_workspace"
+    assert len(sent_codes) == 1  # No reenvía código innecesario
+
+    # Paso 3: Pone nombre a su espacio de trabajo -> entra autenticado como propietario
+    complete = client.post(
+        "/api/auth/register/complete-workspace",
+        json={
+            "setup_token": second_setup_token,
+            "store_name": "Espacio SellFolder Maikol",
+        },
+    )
+    assert complete.status_code == 201
+    comp_data = complete.json()
+    assert comp_data["active_tenant"]["name"] == "Espacio SellFolder Maikol"
+    assert comp_data["permissions"]["is_owner"] is True
+
+    # Todos los setup_tokens pendientes quedan invalidados tras crear el espacio
+    for tok in (first_setup_token, second_setup_token):
+        after = client.post(
+            "/api/auth/register/resume-status",
+            json={"setup_token": tok},
+        )
+        assert after.status_code == 200
+        assert after.json()["valid"] is False

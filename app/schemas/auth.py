@@ -48,6 +48,79 @@ class RegisterOwnerRequest(BaseModel):
         return cleaned
 
 
+class RegisterStartRequest(BaseModel):
+    first_name: str = Field(..., min_length=2, max_length=60)
+    last_name: str = Field(..., min_length=2, max_length=60)
+    email: EmailStr
+    password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def check_password(cls, value: str) -> str:
+        return _validate_password_strength(value)
+
+    @field_validator("first_name", "last_name")
+    @classmethod
+    def strip_names(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("El nombre y apellido deben tener al menos 2 caracteres.")
+        return cleaned
+
+
+class RegisterStartResponse(BaseModel):
+    status: Literal["code_sent", "needs_workspace"]
+    email: str
+    full_name: str
+    expires_in_seconds: int = 600
+    setup_token: Optional[str] = None
+    suggested_store_name: Optional[str] = None
+
+
+class RegisterVerifyCodeRequest(BaseModel):
+    email: EmailStr
+    code: str = Field(..., min_length=4, max_length=12)
+
+    @field_validator("code")
+    @classmethod
+    def normalize_code(cls, value: str) -> str:
+        digits = re.sub(r"\s+", "", value)
+        if not re.fullmatch(r"\d{6}", digits):
+            raise ValueError("El código debe tener 6 dígitos numéricos.")
+        return digits
+
+
+class RegisterVerifyCodeResponse(BaseModel):
+    setup_token: str
+    email: str
+    full_name: str
+    suggested_store_name: Optional[str] = None
+
+
+class RegisterResumeStatusRequest(BaseModel):
+    setup_token: str = Field(..., min_length=20, max_length=256)
+
+
+class RegisterResumeStatusResponse(BaseModel):
+    valid: bool
+    email: Optional[str] = None
+    full_name: Optional[str] = None
+    suggested_store_name: Optional[str] = None
+
+
+class RegisterCompleteWorkspaceRequest(BaseModel):
+    setup_token: str = Field(..., min_length=20, max_length=256)
+    store_name: str = Field(..., min_length=2, max_length=120)
+
+    @field_validator("store_name")
+    @classmethod
+    def strip_workspace_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("El nombre del espacio debe tener al menos 2 caracteres.")
+        return cleaned
+
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=1, max_length=128)

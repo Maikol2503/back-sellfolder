@@ -17,7 +17,14 @@ from app.schemas.auth import (
     LogoutRequest,
     MeResponse,
     RefreshTokenRequest,
+    RegisterCompleteWorkspaceRequest,
     RegisterOwnerRequest,
+    RegisterResumeStatusRequest,
+    RegisterResumeStatusResponse,
+    RegisterStartRequest,
+    RegisterStartResponse,
+    RegisterVerifyCodeRequest,
+    RegisterVerifyCodeResponse,
     SwitchTenantRequest,
 )
 from app.services.auth_service import AuthService
@@ -49,8 +56,74 @@ def register_owner(
     request: Request,
     db: Session = Depends(get_db),
 ) -> AuthResponse:
-    """Registra un nuevo dueño junto con su tienda multitenant aislada."""
+    """Registra un nuevo dueño junto con su espacio multitenant aislado."""
     return AuthService(db).register_owner(
+        payload=payload,
+        ip_address=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+    )
+
+
+@router.post(
+    "/register/start",
+    response_model=RegisterStartResponse,
+    dependencies=[Depends(rate_limit(limit=8, window_seconds=60, scope="auth_register_start"))],
+)
+def start_registration_with_email_code(
+    payload: RegisterStartRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> RegisterStartResponse:
+    """Paso 1: valida nombre, apellido, correo y contraseña y envía código de 6 dígitos con expiración."""
+    return AuthService(db).start_registration(
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post(
+    "/register/verify-code",
+    response_model=RegisterVerifyCodeResponse,
+    dependencies=[Depends(rate_limit(limit=12, window_seconds=60, scope="auth_register_verify"))],
+)
+def verify_registration_email_code(
+    payload: RegisterVerifyCodeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> RegisterVerifyCodeResponse:
+    """Paso 2: verifica el código de 6 dígitos y habilita la creación del espacio de trabajo."""
+    return AuthService(db).verify_registration_code(
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post(
+    "/register/resume-status",
+    response_model=RegisterResumeStatusResponse,
+    dependencies=[Depends(rate_limit(limit=20, window_seconds=60, scope="auth_register_resume"))],
+)
+def check_registration_resume_status(
+    payload: RegisterResumeStatusRequest,
+    db: Session = Depends(get_db),
+) -> RegisterResumeStatusResponse:
+    """Permite reabrir directamente el paso de nombrar el espacio si el usuario cerró la ventana tras verificar su correo."""
+    return AuthService(db).get_registration_resume_status(payload.setup_token)
+
+
+@router.post(
+    "/register/complete-workspace",
+    response_model=AuthResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit(limit=8, window_seconds=60, scope="auth_register_complete"))],
+)
+def complete_registration_workspace(
+    payload: RegisterCompleteWorkspaceRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    """Paso 3: asigna el nombre del espacio de trabajo tras verificar el código y emite la sesión."""
+    return AuthService(db).complete_registration_workspace(
         payload=payload,
         ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),

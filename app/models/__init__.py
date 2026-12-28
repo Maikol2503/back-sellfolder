@@ -1,4 +1,5 @@
 from app.models.audit_log import AuditLog
+from app.models.email_verification import EmailVerification
 from app.models.folder import Folder
 from app.models.notification import Notification
 from app.models.photo import Photo
@@ -12,6 +13,7 @@ from app.models.user import User
 
 __all__ = [
     "AuditLog",
+    "EmailVerification",
     "Folder",
     "Notification",
     "Photo",
