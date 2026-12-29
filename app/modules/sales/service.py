@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 import uuid
@@ -403,6 +404,16 @@ class SaleService:
             if not product_title_snapshot:
                 product_title_snapshot = linked_product.name
 
+        effective_sale_price = (
+            payload.sale_price
+            if payload.sale_price is not None
+            else (
+                linked_product.base_price
+                if (linked_product is not None and linked_product.base_price is not None)
+                else Decimal("0.00")
+            )
+        )
+
         sale = Sale(
             tenant_id=ctx.tenant.id,
             sale_code=effective_sale_code,
@@ -415,7 +426,7 @@ class SaleService:
             marketplace_name_snapshot=marketplace_name_snapshot,
             seller_user_id=seller_user_id,
             seller_name_snapshot=seller_name_snapshot,
-            sale_price=payload.sale_price,
+            sale_price=effective_sale_price,
             currency=payload.currency,
             sold_at=sold_at,
             shipping_label_url=payload.shipping_label_url,

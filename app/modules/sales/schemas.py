@@ -48,7 +48,9 @@ class SaleCreate(BaseModel):
     marketplace_name: Optional[str] = Field(default=None, max_length=80)
     seller_user_id: Optional[str] = None
     seller_name: Optional[str] = Field(default=None, max_length=120)
-    sale_price: Decimal = Field(ge=Decimal("0.00"), le=Decimal("99999999.99"))
+    sale_price: Optional[Decimal] = Field(
+        default=None, ge=Decimal("0.00"), le=Decimal("99999999.99")
+    )
     currency: str = Field(default="EUR", min_length=3, max_length=3)
     sold_at: Optional[datetime] = None
     shipping_label_url: Optional[str] = None
