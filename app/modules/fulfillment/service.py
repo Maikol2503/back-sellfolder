@@ -1,7 +1,11 @@
 from datetime import datetime, timezone
+import ipaddress
+import socket
 from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, HTTPException, status
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -380,3 +384,102 @@ class ShipmentService:
         assert refreshed is not None
         cover_map = self._resolve_cover_photo_map(ctx.tenant.id, [refreshed])
         return self._to_queue_item(refreshed, cover_map.get(refreshed.id))
+
+    @staticmethod
+    def _validate_public_https_url(raw_url: str) -> str:
+        parsed = urlparse(raw_url.strip())
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="La URL de etiqueta externa debe usar HTTPS válido.",
+            )
+        try:
+            infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="No se pudo resolver el host de la etiqueta externa.",
+            ) from exc
+
+        for info in infos:
+            ip_str = info[4][0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="La URL de etiqueta externa no está permitida.",
+                )
+        return raw_url.strip()
+
+    def fetch_external_label(
+        self,
+        ctx: AuthContext,
+        shipment_id: str,
+    ) -> tuple[bytes, str]:
+        """Descarga la etiqueta externa (PDF/imagen) del lado servidor evitando bloqueos CORS en móvil/PWA."""
+        row = self.shipments.get_by_id(ctx.tenant.id, shipment_id)
+        if row is None or row.sale is None or row.sale.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Envío no encontrado en este espacio.",
+            )
+        raw_url = (row.sale.shipping_label_url or "").strip()
+        if not raw_url:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Este envío no tiene una URL de etiqueta externa.",
+            )
+
+        target_url = self._validate_public_https_url(raw_url)
+        max_bytes = 15 * 1024 * 1024
+
+        try:
+            with httpx.Client(
+                timeout=15.0,
+                follow_redirects=True,
+                max_redirects=3,
+                headers={"User-Agent": "SellFolder/1.0"},
+            ) as client:
+                with client.stream("GET", target_url) as resp:
+                    if resp.status_code >= 400:
+                        raise HTTPException(
+                            status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="No se pudo descargar la etiqueta externa (puede haber caducado).",
+                        )
+                    self._validate_public_https_url(str(resp.url))
+                    content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes():
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise HTTPException(
+                                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                detail="La etiqueta externa supera el tamaño máximo permitido (15 MB).",
+                            )
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+        except HTTPException:
+            raise
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Error de red al obtener la etiqueta externa.",
+            ) from exc
+
+        if data.startswith(b"%PDF-"):
+            content_type = "application/pdf"
+        elif not (content_type == "application/pdf" or content_type.startswith("image/")):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="La URL externa no devuelve un PDF ni una imagen imprimible directamente.",
+            )
+
+        return data, content_type

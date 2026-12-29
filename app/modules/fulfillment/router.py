@@ -1,6 +1,6 @@
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -118,4 +118,24 @@ def mark_shipment_label_printed(
         ctx=ctx,
         shipment_id=shipment_id,
         ip_address=get_client_ip(request),
+    )
+
+
+@router.get("/{shipment_id}/external-label")
+def proxy_shipment_external_label(
+    shipment_id: str,
+    ctx: AuthContext = Depends(
+        require_any_permission("fulfillment:view", "fulfillment:print_label", "fulfillment:pack", "sales:manage")
+    ),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Proxy autenticado y seguro (anti-SSRF) de la URL de etiqueta externa para previsualizar e imprimir sin CORS."""
+    data, media_type = ShipmentService(db).fetch_external_label(ctx=ctx, shipment_id=shipment_id)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "Content-Disposition": "inline",
+        },
     )
