@@ -1,7 +1,7 @@
 from app.models.audit_log import AuditLog
 from app.models.email_verification import EmailVerification
 from app.models.folder import Folder
-from app.models.notification import Notification
+from app.models.notification import Notification, PushSubscription
 from app.models.photo import Photo
 from app.models.product import Product
 from app.models.refresh_token import RefreshToken
@@ -18,6 +18,7 @@ __all__ = [
     "Notification",
     "Photo",
     "Product",
+    "PushSubscription",
     "RefreshToken",
     "Tenant",
     "TenantInvitation",

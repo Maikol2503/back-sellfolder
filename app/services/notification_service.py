@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext
-from app.core.config import get_settings
+from app.core.config import settings
 from app.models.folder import Folder
 from app.models.notification import Notification, PushSubscription
 from app.models.photo import Photo
@@ -299,7 +299,6 @@ class NotificationService:
         return MarkAllReadResponse(marked_count=count)
 
     def get_vapid_public_key(self) -> VapidPublicKeyResponse:
-        settings = get_settings()
         key = (settings.VAPID_PUBLIC_KEY or "").strip() or None
         return VapidPublicKeyResponse(public_key=key)
 
@@ -353,7 +352,6 @@ class NotificationService:
     ) -> None:
         if webpush is None:
             return
-        settings = get_settings()
         priv = (settings.VAPID_PRIVATE_KEY or "").strip()
         if not priv:
             return

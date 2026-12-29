@@ -43,7 +43,7 @@ class MarkAllReadResponse(BaseModel):
 
 
 class VapidPublicKeyResponse(BaseModel):
-    public_key: str | None = None
+    public_key: Optional[str] = None
 
 
 class PushSubscriptionKeys(BaseModel):
