@@ -7,6 +7,7 @@ from app.api.deps import AuthContext, require_owner, require_permission
 from app.core.rate_limit import get_client_ip, rate_limit
 from app.db.session import get_db
 from app.schemas.catalog import (
+    AIGenerateFolderRequest,
     AIGenerateFolderResponse,
     FolderRead,
     PhotoListResponse,
@@ -34,6 +35,7 @@ async def generate_folder_details_preview_with_ai(
     size: Optional[str] = Form(default=None),
     product_id: Optional[str] = Form(default=None),
     folder_id: Optional[str] = Form(default=None),
+    extra_instructions: Optional[str] = Form(default=None),
     ctx: AuthContext = Depends(require_permission("can_edit")),
     db: Session = Depends(get_db),
 ) -> AIGenerateFolderResponse:
@@ -57,6 +59,7 @@ async def generate_folder_details_preview_with_ai(
         size_hint=size,
         product_id=product_id,
         folder_id=folder_id,
+        extra_instructions=extra_instructions,
     )
 
 
@@ -76,12 +79,14 @@ def get_folder(
 )
 def generate_folder_details_with_ai(
     folder_id: str,
+    payload: Optional[AIGenerateFolderRequest] = Body(default=None),
     ctx: AuthContext = Depends(require_permission("can_edit")),
     db: Session = Depends(get_db),
 ) -> AIGenerateFolderResponse:
     return AIService(db).generate_folder_details(
         ctx=ctx,
         folder_id=folder_id,
+        extra_instructions=payload.extra_instructions if payload else None,
     )
 
 

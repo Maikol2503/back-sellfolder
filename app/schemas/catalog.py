@@ -197,6 +197,12 @@ class PhotoListResponse(BaseModel):
     has_more: bool
 
 
+class AIGenerateFolderRequest(BaseModel):
+    """Indicaciones opcionales del usuario para una generación/regeneración puntual."""
+
+    extra_instructions: Optional[str] = Field(default=None, max_length=1500)
+
+
 class AIGenerateFolderResponse(BaseModel):
     """Borrador devuelto por la IA (NO se guarda en BD hasta que el usuario pulse Guardar)."""
 

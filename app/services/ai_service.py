@@ -462,6 +462,7 @@ class AIService:
         self,
         ctx: AuthContext,
         folder_id: str,
+        extra_instructions: Optional[str] = None,
     ) -> AIGenerateFolderResponse:
         folder = self.folders.get_by_id(ctx.tenant.id, folder_id, include_trashed=False)
         if folder is None:
@@ -524,6 +525,7 @@ class AIService:
             product_id=product.id,
             folder_id=folder.id,
             folder_number=folder.folder_number,
+            extra_instructions=extra_instructions,
         )
 
     def generate_preview_from_uploads(
@@ -534,6 +536,7 @@ class AIService:
         size_hint: Optional[str] = None,
         product_id: Optional[str] = None,
         folder_id: Optional[str] = None,
+        extra_instructions: Optional[str] = None,
     ) -> AIGenerateFolderResponse:
         """Genera título y descripción desde fotos recién seleccionadas antes de guardarlas."""
         loaded = list(raw_loaded_photos[:MAX_AI_PHOTOS_PER_REQUEST])
@@ -574,6 +577,7 @@ class AIService:
             product_id=product_id,
             folder_id=folder_id,
             folder_number=folder_number,
+            extra_instructions=extra_instructions,
         )
 
     def _generate_from_loaded_photos(
@@ -585,6 +589,7 @@ class AIService:
         product_id: Optional[str] = None,
         folder_id: Optional[str] = None,
         folder_number: int = 1,
+        extra_instructions: Optional[str] = None,
     ) -> AIGenerateFolderResponse:
         visual_payloads, used_collage = build_ai_visual_payloads(raw_loaded_photos)
         parts: list[dict[str, Any]] = [
@@ -620,6 +625,13 @@ class AIService:
 
         if hints:
             user_prompt += "\nDatos ya anotados en la ficha (úsalos si coinciden con las fotos): " + " · ".join(hints)
+
+        cleaned_extra = (extra_instructions or "").strip()
+        if cleaned_extra:
+            user_prompt += (
+                "\n\n📌 INDICACIONES ESPECÍFICAS DEL USUARIO PARA ESTA PRENDA (tenlas muy en cuenta): "
+                f"{cleaned_extra}"
+            )
 
         sibling_folders = []
         if product_id and not product_id.startswith("draft-"):
