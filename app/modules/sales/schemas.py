@@ -48,13 +48,22 @@ class SaleCreate(BaseModel):
     marketplace_name: Optional[str] = Field(default=None, max_length=80)
     seller_user_id: Optional[str] = None
     seller_name: Optional[str] = Field(default=None, max_length=120)
-    sale_price: Optional[Decimal] = Field(
-        default=None, ge=Decimal("0.00"), le=Decimal("99999999.99")
+    sale_price: Decimal = Field(
+        default=Decimal("0.00"), ge=Decimal("0.00"), le=Decimal("99999999.99")
     )
     currency: str = Field(default="EUR", min_length=3, max_length=3)
     sold_at: Optional[datetime] = None
     shipping_label_url: Optional[str] = None
     notes: Optional[str] = None
+
+    @field_validator("sale_price", mode="before")
+    @classmethod
+    def default_sale_price(cls, v):
+        if v is None:
+            return Decimal("0.00")
+        if isinstance(v, str) and not v.strip():
+            return Decimal("0.00")
+        return v
 
     @field_validator("sale_code")
     @classmethod
@@ -118,6 +127,15 @@ class SaleUpdate(BaseModel):
     shipping_label_url: Optional[str] = None
     notes: Optional[str] = None
     status: Optional[SaleStatus] = None
+
+    @field_validator("sale_price", mode="before")
+    @classmethod
+    def coerce_sale_price_update(cls, v):
+        if v is None:
+            return Decimal("0.00")
+        if isinstance(v, str) and not v.strip():
+            return Decimal("0.00")
+        return v
 
     @field_validator("sale_code")
     @classmethod
