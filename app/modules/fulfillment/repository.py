@@ -1,7 +1,7 @@
 from typing import Optional
 
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.pagination import (
     compute_next_cursor,
@@ -19,11 +19,11 @@ class ShipmentRepository:
     @staticmethod
     def _base_options():
         return (
-            selectinload(Shipment.sale).selectinload(Sale.attachments),
-            selectinload(Shipment.carrier),
-            selectinload(Shipment.assigned_packer),
-            selectinload(Shipment.packed_by),
-            selectinload(Shipment.shipped_by),
+            joinedload(Shipment.sale).selectinload(Sale.attachments),
+            joinedload(Shipment.carrier),
+            joinedload(Shipment.assigned_packer),
+            joinedload(Shipment.packed_by),
+            joinedload(Shipment.shipped_by),
         )
 
     def get_by_id(
@@ -118,15 +118,6 @@ class ShipmentRepository:
                 )
             )
 
-        total = int(
-            self.db.scalar(
-                select(func.count(Shipment.id))
-                .join(Sale, Shipment.sale_id == Sale.id)
-                .where(*conds)
-            )
-            or 0
-        )
-
         page_conds = list(conds)
         if cursor:
             cursor_ts, cursor_id = decode_keyset_cursor(cursor)
@@ -153,11 +144,24 @@ class ShipmentRepository:
         )
         if not cursor and offset > 0:
             stmt = stmt.offset(offset)
-        raw_rows = list(self.db.scalars(stmt).all())
+        raw_rows = list(self.db.scalars(stmt).unique().all())
         rows, has_more, next_cursor = compute_next_cursor(
             raw_rows,
             limit,
             ts_getter=lambda r: r.created_at,
             id_getter=lambda r: r.id,
         )
+
+        # Ahorra una consulta COUNT(*) extra a TiDB cuando todos los resultados caben en la primera página
+        if not cursor and offset == 0 and not has_more:
+            total = len(rows)
+        else:
+            total = int(
+                self.db.scalar(
+                    select(func.count(Shipment.id))
+                    .join(Sale, Shipment.sale_id == Sale.id)
+                    .where(*conds)
+                )
+                or 0
+            )
         return rows, total, has_more, next_cursor

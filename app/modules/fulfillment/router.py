@@ -54,11 +54,15 @@ async def stream_shipments_events(
     ctx: AuthContext = Depends(
         require_any_permission("fulfillment:view", "sales:view", "sales:manage")
     ),
+    db: Session = Depends(get_db),
 ) -> StreamingResponse:
     """Canal SSE ligero autenticado para refrescar en vivo la cola del empaquetador."""
+    tenant_id = ctx.tenant.id
+    # Liberamos la conexión SQL de inmediato para que el stream SSE no retenga conexiones del pool.
+    db.close()
     return StreamingResponse(
         fulfillment_stream_broker.event_generator(
-            ctx.tenant.id,
+            tenant_id,
             max_events=max_events,
         ),
         media_type="text/event-stream",
