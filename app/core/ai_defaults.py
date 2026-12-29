@@ -116,6 +116,7 @@ Copia exactamente este bloque rellenando únicamente los campos entre corchetes.
 • 🏷 𝗠𝗮𝗿𝗰𝗮: [marca]
 • 📐 𝗧𝗮𝗹𝗹𝗮: [talla]
 • 👌 𝗘𝘀𝘁𝗮𝗱𝗼: [Estado exacto; si detectas algún desperfecto o el usuario indica uno, añádelo aquí entre paréntesis, ej: Buen estado (pequeña mancha en la manga)]
+• 🧵 𝗧𝗲𝗷𝗶𝗱𝗼: [Composición y tipo de tejido si se detecta en la etiqueta o lo indica el usuario; si no se detecta, omite esta línea por completo]
 • 🚚 𝗘𝗻𝘃𝗶𝗼: 24-48h
 
 📏 𝗠𝗲𝗱𝗶𝗱𝗮𝘀 aproximadas: En las fotos
