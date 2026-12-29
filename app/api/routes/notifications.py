@@ -7,7 +7,10 @@ from app.schemas.notification import (
     MarkAllReadResponse,
     NotificationListResponse,
     NotificationRead,
+    PushSubscriptionCreate,
+    PushSubscriptionDelete,
     UnreadCountResponse,
+    VapidPublicKeyResponse,
 )
 from app.services.notification_service import NotificationService
 
@@ -57,3 +60,32 @@ def mark_all_notifications_read(
 ) -> MarkAllReadResponse:
     """Marca todas las notificaciones pendientes del usuario como leídas."""
     return NotificationService(db).mark_all_read(ctx)
+
+
+@router.get("/push/vapid-public-key", response_model=VapidPublicKeyResponse)
+def get_vapid_public_key(
+    ctx: AuthContext = Depends(require_permission("can_view")),
+    db: Session = Depends(get_db),
+) -> VapidPublicKeyResponse:
+    """Devuelve la clave pública VAPID para suscribir el navegador a Web Push."""
+    return NotificationService(db).get_vapid_public_key()
+
+
+@router.post("/push/subscribe", status_code=204)
+def subscribe_push(
+    payload: PushSubscriptionCreate,
+    ctx: AuthContext = Depends(require_permission("can_view")),
+    db: Session = Depends(get_db),
+) -> None:
+    """Registra o actualiza una suscripción Web Push para el usuario actual."""
+    NotificationService(db).save_push_subscription(ctx, payload)
+
+
+@router.post("/push/unsubscribe", status_code=204)
+def unsubscribe_push(
+    payload: PushSubscriptionDelete,
+    ctx: AuthContext = Depends(require_permission("can_view")),
+    db: Session = Depends(get_db),
+) -> None:
+    """Elimina una suscripción Web Push del usuario actual."""
+    NotificationService(db).delete_push_subscription(ctx, payload.endpoint)

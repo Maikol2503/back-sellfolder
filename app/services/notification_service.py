@@ -1,6 +1,8 @@
 import base64
 from datetime import datetime, timezone
 import io
+import json
+import logging
 from typing import Literal, Optional
 
 from fastapi import HTTPException, status
@@ -9,8 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext
+from app.core.config import get_settings
 from app.models.folder import Folder
-from app.models.notification import Notification
+from app.models.notification import Notification, PushSubscription
 from app.models.photo import Photo
 from app.models.product import Product
 from app.repositories.notification_repository import NotificationRepository
@@ -18,9 +21,19 @@ from app.schemas.notification import (
     MarkAllReadResponse,
     NotificationListResponse,
     NotificationRead,
+    PushSubscriptionCreate,
     UnreadCountResponse,
+    VapidPublicKeyResponse,
 )
 from app.services import storage_service
+
+logger = logging.getLogger(__name__)
+
+try:
+    from pywebpush import WebPushException, webpush
+except ImportError:  # pragma: no cover
+    webpush = None  # type: ignore[assignment]
+    WebPushException = Exception  # type: ignore[misc, assignment]
 
 EventKind = Literal["PRODUCT_SOLD", "PRODUCT_DELETED"]
 
@@ -189,6 +202,13 @@ class NotificationService:
                 )
             )
             created_count += 1
+            self._send_web_push(
+                tenant_id=tenant_id,
+                user_id=recipient_id,
+                title=title[:200],
+                body=message,
+                url="/notifications",
+            )
 
         if created_count > 0:
             self.db.flush()
@@ -277,3 +297,107 @@ class NotificationService:
         count = self.repo.mark_all_read(ctx.tenant.id, ctx.user.id)
         self.db.commit()
         return MarkAllReadResponse(marked_count=count)
+
+    def get_vapid_public_key(self) -> VapidPublicKeyResponse:
+        settings = get_settings()
+        key = (settings.VAPID_PUBLIC_KEY or "").strip() or None
+        return VapidPublicKeyResponse(public_key=key)
+
+    def save_push_subscription(
+        self,
+        ctx: AuthContext,
+        payload: PushSubscriptionCreate,
+    ) -> None:
+        existing = (
+            self.db.query(PushSubscription)
+            .filter(
+                PushSubscription.user_id == ctx.user.id,
+                PushSubscription.endpoint == payload.endpoint,
+            )
+            .first()
+        )
+        if existing is not None:
+            existing.tenant_id = ctx.tenant.id
+            existing.p256dh = payload.keys.p256dh
+            existing.auth = payload.keys.auth
+        else:
+            self.db.add(
+                PushSubscription(
+                    user_id=ctx.user.id,
+                    tenant_id=ctx.tenant.id,
+                    endpoint=payload.endpoint,
+                    p256dh=payload.keys.p256dh,
+                    auth=payload.keys.auth,
+                )
+            )
+        self.db.commit()
+
+    def delete_push_subscription(self, ctx: AuthContext, endpoint: str) -> None:
+        (
+            self.db.query(PushSubscription)
+            .filter(
+                PushSubscription.user_id == ctx.user.id,
+                PushSubscription.endpoint == endpoint,
+            )
+            .delete(synchronize_session=False)
+        )
+        self.db.commit()
+
+    def _send_web_push(
+        self,
+        tenant_id: str,
+        user_id: str,
+        title: str,
+        body: str,
+        url: str = "/notifications",
+    ) -> None:
+        if webpush is None:
+            return
+        settings = get_settings()
+        priv = (settings.VAPID_PRIVATE_KEY or "").strip()
+        if not priv:
+            return
+
+        subs = (
+            self.db.query(PushSubscription)
+            .filter(
+                PushSubscription.tenant_id == tenant_id,
+                PushSubscription.user_id == user_id,
+            )
+            .all()
+        )
+        if not subs:
+            return
+
+        payload_json = json.dumps(
+            {
+                "title": title,
+                "body": body,
+                "url": url,
+                "tag": f"sf-{tenant_id}-{user_id}",
+            }
+        )
+        claim = (settings.VAPID_CLAIM_EMAIL or "mailto:soporte@sellfolder.com").strip()
+        for sub in subs:
+            try:
+                webpush(
+                    subscription_info={
+                        "endpoint": sub.endpoint,
+                        "keys": {
+                            "p256dh": sub.p256dh,
+                            "auth": sub.auth,
+                        },
+                    },
+                    data=payload_json,
+                    vapid_private_key=priv,
+                    vapid_claims={"sub": claim},
+                    ttl=86400,
+                )
+            except WebPushException as exc:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in (404, 410):
+                    self.db.delete(sub)
+                else:
+                    logger.warning("Error enviando Web Push a %s: %s", user_id, exc)
+            except Exception as exc:
+                logger.warning("Error inesperado enviando Web Push: %s", exc)

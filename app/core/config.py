@@ -63,6 +63,9 @@ class Settings(BaseSettings):
 
     # Correo saliente: API HTTPS de Resend en producción y SMTP como fallback en local
     RESEND_API_KEY: Optional[str] = None
+    VAPID_PUBLIC_KEY: Optional[str] = None
+    VAPID_PRIVATE_KEY: Optional[str] = None
+    VAPID_CLAIM_EMAIL: str = "mailto:soporte@sellfolder.com"
     SMTP_HOST: str = "smtp.hostinger.com"
     SMTP_PORT: int = Field(default=465, ge=1, le=65535)
     SMTP_USER: Optional[str] = None
