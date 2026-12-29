@@ -130,6 +130,7 @@ class SaleService:
             shipping_label_url=row.shipping_label_url,
             notes=row.notes,
             status=row.status,
+            is_exported_excel=bool(row.is_exported_excel),
             created_by_user_id=row.created_by_user_id,
             deleted_at=row.deleted_at,
             shipment_id=row.shipment.id if row.shipment is not None else None,
@@ -269,6 +270,7 @@ class SaleService:
         marketplace_id: Optional[str] = None,
         seller_user_id: Optional[str] = None,
         is_external_product: Optional[bool] = None,
+        is_exported_excel: Optional[bool] = None,
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
         include_deleted: bool = False,
@@ -283,6 +285,7 @@ class SaleService:
             marketplace_id=marketplace_id,
             seller_user_id=seller_user_id,
             is_external_product=is_external_product,
+            is_exported_excel=is_exported_excel,
             date_from=date_from,
             date_to=date_to,
             include_deleted=include_deleted,
@@ -625,6 +628,8 @@ class SaleService:
                 activated_fulfillment = True
         if "notes" in fields_set:
             sale.notes = payload.notes
+        if "is_exported_excel" in fields_set and payload.is_exported_excel is not None:
+            sale.is_exported_excel = payload.is_exported_excel
         cancelled_fulfillment = False
         if "status" in fields_set and payload.status is not None:
             previous_sale_status = sale.status
@@ -688,6 +693,35 @@ class SaleService:
                 shipment_id=sale.shipment.id,
             )
 
+        refreshed = self.sales.get_by_id(ctx.tenant.id, sale.id)
+        assert refreshed is not None
+        cover_map = self._resolve_cover_photo_map(ctx.tenant.id, [refreshed])
+        return self._to_detail(refreshed, cover_photo_id=cover_map.get(refreshed.id))
+
+    def toggle_excel_exported(
+        self,
+        ctx: AuthContext,
+        sale_id: str,
+        ip_address: Optional[str] = None,
+    ) -> SaleDetailRead:
+        sale = self.sales.get_by_id(ctx.tenant.id, sale_id)
+        if sale is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Venta no encontrada en este espacio.",
+            )
+        previous = bool(sale.is_exported_excel)
+        sale.is_exported_excel = not previous
+        self.audit.log(
+            action="SALE_EXCEL_TOGGLED",
+            tenant_id=ctx.tenant.id,
+            user_id=ctx.user.id,
+            entity_type="sale",
+            entity_id=sale.id,
+            changes=[("is_exported_excel", previous, sale.is_exported_excel)],
+            ip_address=ip_address,
+        )
+        self.db.commit()
         refreshed = self.sales.get_by_id(ctx.tenant.id, sale.id)
         assert refreshed is not None
         cover_map = self._resolve_cover_photo_map(ctx.tenant.id, [refreshed])

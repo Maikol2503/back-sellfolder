@@ -85,6 +85,7 @@ class SaleRepository:
         marketplace_id: Optional[str] = None,
         seller_user_id: Optional[str] = None,
         is_external_product: Optional[bool] = None,
+        is_exported_excel: Optional[bool] = None,
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
         include_deleted: bool = False,
@@ -103,6 +104,8 @@ class SaleRepository:
             conds.append(Sale.seller_user_id == seller_user_id)
         if is_external_product is not None:
             conds.append(Sale.is_external_product.is_(is_external_product))
+        if is_exported_excel is not None:
+            conds.append(Sale.is_exported_excel.is_(is_exported_excel))
         if date_from is not None:
             conds.append(Sale.sold_at >= date_from)
         if date_to is not None:

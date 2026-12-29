@@ -43,6 +43,7 @@ def list_sales(
     marketplace_id: Optional[str] = Query(default=None),
     seller_user_id: Optional[str] = Query(default=None),
     is_external_product: Optional[bool] = Query(default=None),
+    is_exported_excel: Optional[bool] = Query(default=None),
     date_from: Optional[datetime] = Query(default=None),
     date_to: Optional[datetime] = Query(default=None),
     include_deleted: bool = Query(default=False),
@@ -62,6 +63,7 @@ def list_sales(
         marketplace_id=marketplace_id,
         seller_user_id=seller_user_id,
         is_external_product=is_external_product,
+        is_exported_excel=is_exported_excel,
         date_from=date_from,
         date_to=date_to,
         include_deleted=include_deleted,
@@ -123,6 +125,21 @@ def update_sale(
         ctx=ctx,
         sale_id=sale_id,
         payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/{sale_id}/toggle-excel", response_model=SaleDetailRead)
+def toggle_sale_excel(
+    sale_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_any_permission("sales:create", "sales:manage")),
+    db: Session = Depends(get_db),
+) -> SaleDetailRead:
+    """Marca o desmarca en 1 toque si la venta ya fue registrada en el Excel."""
+    return SaleService(db).toggle_excel_exported(
+        ctx=ctx,
+        sale_id=sale_id,
         ip_address=get_client_ip(request),
     )
 

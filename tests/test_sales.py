@@ -583,3 +583,63 @@ def test_quick_sale_defaults_vinted_optional_sku_auto_link_and_cover_photo(
     assert ext_sku.json()["product_id"] is None
     assert ext_sku.json()["product_code_snapshot"] == "NO-EXISTE-99"
     assert ext_sku.json()["product_cover_photo_id"] is None
+
+
+def test_sale_excel_exported_toggle_and_migration(client: TestClient) -> None:
+    owner = _register_owner(client, "excel_toggle@example.com", "Tienda Excel")
+    hdr = _auth_header(owner["tokens"]["access_token"])
+
+    created = client.post(
+        "/api/sales",
+        headers=hdr,
+        json={"sale_price": "18.50"},
+    )
+    assert created.status_code == 201, created.text
+    sale = created.json()
+    assert sale["is_exported_excel"] is False
+
+    toggled_on = client.post(f"/api/sales/{sale['id']}/toggle-excel", headers=hdr)
+    assert toggled_on.status_code == 200, toggled_on.text
+    assert toggled_on.json()["is_exported_excel"] is True
+
+    toggled_off = client.post(f"/api/sales/{sale['id']}/toggle-excel", headers=hdr)
+    assert toggled_off.status_code == 200, toggled_off.text
+    assert toggled_off.json()["is_exported_excel"] is False
+
+    patched = client.patch(
+        f"/api/sales/{sale['id']}",
+        headers=hdr,
+        json={"is_exported_excel": True},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["is_exported_excel"] is True
+
+    # Filtro por is_exported_excel=false / true
+    assert client.get("/api/sales?is_exported_excel=true", headers=hdr).json()["total"] == 1
+    assert client.get("/api/sales?is_exported_excel=false", headers=hdr).json()["total"] == 0
+
+    # Verificación idempotente de migración Alembic c5e8a2f71d39
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "c5e8a2f71d39_add_sale_is_exported_excel.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_excel", mig_path)
+    assert spec and spec.loader
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    engine = sa.create_engine("sqlite:///:memory:", future=True)
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE sales (id VARCHAR(36) PRIMARY KEY)"))
+        ctx_op = MigrationContext.configure(conn)
+        with Operations.context(ctx_op):
+            mig.upgrade()
+            mig.upgrade()  # idempotente
+        cols = {c["name"] for c in sa.inspect(conn).get_columns("sales")}
+        assert "is_exported_excel" in cols
+        with Operations.context(ctx_op):
+            mig.downgrade()
+        cols_after = {c["name"] for c in sa.inspect(conn).get_columns("sales")}
+        assert "is_exported_excel" not in cols_after

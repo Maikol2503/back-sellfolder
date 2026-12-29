@@ -153,6 +153,12 @@ class Sale(Base, TimestampMixin):
         default="confirmed",
         index=True,
     )
+    is_exported_excel: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("0"),
+    )
     created_by_user_id: Mapped[Optional[str]] = mapped_column(
         String(36),
         ForeignKey("users.id", ondelete="SET NULL"),

@@ -127,6 +127,7 @@ class SaleUpdate(BaseModel):
     shipping_label_url: Optional[str] = None
     notes: Optional[str] = None
     status: Optional[SaleStatus] = None
+    is_exported_excel: Optional[bool] = None
 
     @field_validator("sale_price", mode="before")
     @classmethod
@@ -229,6 +230,7 @@ class SaleSummaryRead(BaseModel):
     shipping_label_url: Optional[str] = None
     notes: Optional[str] = None
     status: str
+    is_exported_excel: bool = False
     created_by_user_id: Optional[str] = None
     deleted_at: Optional[datetime] = None
     shipment_id: Optional[str] = None
