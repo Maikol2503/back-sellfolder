@@ -32,10 +32,23 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:4200"
     CORS_ORIGINS: str = "http://localhost:4200"
 
-    # Tokens e invitaciones
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, ge=5, le=120)
-    REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=30, ge=1, le=90)
+    # Tokens e invitaciones (sesión persistente hasta cierre explícito por defecto)
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=120, ge=5, le=10080)
+    REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=3650, ge=1, le=36500)
+    PERSISTENT_SESSIONS: bool = True
     INVITATION_EXPIRE_DAYS: int = Field(default=7, ge=1, le=30)
+
+    @property
+    def effective_access_token_expire_minutes(self) -> int:
+        if self.PERSISTENT_SESSIONS:
+            return max(self.ACCESS_TOKEN_EXPIRE_MINUTES, 120)
+        return self.ACCESS_TOKEN_EXPIRE_MINUTES
+
+    @property
+    def effective_refresh_token_expire_days(self) -> int:
+        if self.PERSISTENT_SESSIONS:
+            return max(self.REFRESH_TOKEN_EXPIRE_DAYS, 3650)
+        return self.REFRESH_TOKEN_EXPIRE_DAYS
 
     # Almacenamiento de fotos ('local' o 'r2')
     STORAGE_BACKEND: Literal["local", "r2"] = "local"

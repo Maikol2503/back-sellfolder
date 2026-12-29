@@ -151,14 +151,14 @@ def login(
 @router.post(
     "/refresh",
     response_model=AuthResponse,
-    dependencies=[Depends(rate_limit(limit=20, window_seconds=60, scope="auth_refresh"))],
+    dependencies=[Depends(rate_limit(limit=180, window_seconds=60, scope="auth_refresh"))],
 )
 def refresh_tokens(
     payload: RefreshTokenRequest,
     request: Request,
     db: Session = Depends(get_db),
 ) -> AuthResponse:
-    """Rota el Refresh Token y entrega un nuevo par de tokens."""
+    """Renueva el Access JWT manteniendo activa la sesión persistente hasta su cierre explícito."""
     return AuthService(db).refresh_session(
         raw_refresh_token=payload.refresh_token,
         ip_address=get_client_ip(request),

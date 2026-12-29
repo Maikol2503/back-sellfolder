@@ -56,9 +56,9 @@ def generate_opaque_token() -> tuple[str, str]:
 
 
 def create_access_token(user_id: str, tenant_id: str) -> tuple[str, int]:
-    """Crea un Access JWT de corta duración vinculado al usuario y a su tienda activa."""
+    """Crea un Access JWT vinculado al usuario y a su espacio activo."""
     now = datetime.now(timezone.utc)
-    expires_in = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    expires_in = settings.effective_access_token_expire_minutes * 60
     expire = now + timedelta(seconds=expires_in)
 
     payload: dict[str, Any] = {

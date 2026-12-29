@@ -89,3 +89,12 @@ def unsubscribe_push(
 ) -> None:
     """Elimina una suscripción Web Push del usuario actual."""
     NotificationService(db).delete_push_subscription(ctx, payload.endpoint)
+
+
+@router.post("/push/test")
+def send_test_push(
+    ctx: AuthContext = Depends(require_permission("can_view")),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    """Envía una notificación Web Push real de prueba a los dispositivos del usuario."""
+    return NotificationService(db).send_test_push(ctx)

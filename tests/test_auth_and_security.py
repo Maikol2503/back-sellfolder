@@ -16,7 +16,7 @@ def test_security_headers_and_health(client: TestClient) -> None:
     assert res.headers["X-Frame-Options"] == "DENY"
 
 
-def test_register_login_refresh_and_theft_detection(client: TestClient) -> None:
+def test_register_login_persistent_refresh_and_explicit_logout(client: TestClient) -> None:
     reg = client.post(
         "/api/auth/register",
         json={
@@ -30,26 +30,118 @@ def test_register_login_refresh_and_theft_detection(client: TestClient) -> None:
     data = reg.json()
     assert data["user"]["email"] == "maikol@example.com"
     assert data["permissions"]["is_owner"] is True
+    assert data["tokens"]["expires_in"] >= 7200
 
     access = data["tokens"]["access_token"]
-    old_refresh = data["tokens"]["refresh_token"]
+    device1_refresh = data["tokens"]["refresh_token"]
 
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {access}"})
     assert me.status_code == 200
     assert me.json()["active_tenant"]["slug"] == "tienda-vinted-maikol"
 
-    # Rotación normal de refresh token
-    ref = client.post("/api/auth/refresh", json={"refresh_token": old_refresh})
-    assert ref.status_code == 200
-    new_refresh = ref.json()["tokens"]["refresh_token"]
-    assert new_refresh != old_refresh
+    # Segundo dispositivo inicia sesión de forma independiente
+    login_device2 = client.post(
+        "/api/auth/login",
+        json={"email": "maikol@example.com", "password": "Password123"},
+    )
+    assert login_device2.status_code == 200
+    device2_refresh = login_device2.json()["tokens"]["refresh_token"]
+    assert device2_refresh != device1_refresh
 
-    # Intento de reuso del refresh token viejo (detección de robo) -> revoca TODAS las sesiones
-    stolen = client.post("/api/auth/refresh", json={"refresh_token": old_refresh})
-    assert stolen.status_code == 401
+    # Renovación persistente e idempotente (multi-pestaña / reintento tras microcorte de red)
+    ref1 = client.post("/api/auth/refresh", json={"refresh_token": device1_refresh})
+    assert ref1.status_code == 200
+    assert ref1.json()["tokens"]["refresh_token"] == device1_refresh
+    new_access_1 = ref1.json()["tokens"]["access_token"]
+    assert new_access_1 != access
 
-    after_theft = client.post("/api/auth/refresh", json={"refresh_token": new_refresh})
-    assert after_theft.status_code == 401
+    ref2 = client.post("/api/auth/refresh", json={"refresh_token": device1_refresh})
+    assert ref2.status_code == 200
+    assert ref2.json()["tokens"]["refresh_token"] == device1_refresh
+    new_access_2 = ref2.json()["tokens"]["access_token"]
+
+    me_after = client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_access_2}"})
+    assert me_after.status_code == 200
+
+    # El cierre explícito en el dispositivo 1 solo cierra ese dispositivo; el dispositivo 2 sigue activo
+    out1 = client.post("/api/auth/logout", json={"refresh_token": device1_refresh})
+    assert out1.status_code == 204
+
+    after_logout_1 = client.post("/api/auth/refresh", json={"refresh_token": device1_refresh})
+    assert after_logout_1.status_code == 401
+
+    still_active_2 = client.post("/api/auth/refresh", json={"refresh_token": device2_refresh})
+    assert still_active_2.status_code == 200
+
+    # Cierre global de todos los dispositivos
+    device2_access = still_active_2.json()["tokens"]["access_token"]
+    out_all = client.post(
+        "/api/auth/logout-all",
+        headers={"Authorization": f"Bearer {device2_access}"},
+    )
+    assert out_all.status_code == 204
+
+    after_logout_all = client.post("/api/auth/refresh", json={"refresh_token": device2_refresh})
+    assert after_logout_all.status_code == 401
+
+
+def test_refresh_fallback_when_removed_from_one_workspace_and_reject_when_none_left(
+    client: TestClient,
+) -> None:
+    # Dueño A crea Tienda A e invita a Empleado
+    owner_reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "owner_ws@example.com",
+            "password": "Password123",
+            "full_name": "Owner A",
+            "store_name": "Tienda A",
+        },
+    ).json()
+    owner_hdr = {"Authorization": f"Bearer {owner_reg['tokens']['access_token']}"}
+
+    inv = client.post(
+        "/api/team/invitations",
+        headers=owner_hdr,
+        json={"label": "Invitado", "invited_email": "guest_ws@example.com"},
+    ).json()
+
+    guest_accept = client.post(
+        "/api/team/invitations/accept-register",
+        json={
+            "token": inv["invite_token"],
+            "full_name": "Invitado",
+            "email": "guest_ws@example.com",
+            "password": "Password123",
+        },
+    )
+    assert guest_accept.status_code == 201
+    guest_On_A_refresh = guest_accept.json()["tokens"]["refresh_token"]
+    guest_On_A_access = guest_accept.json()["tokens"]["access_token"]
+
+    # El invitado abre además su propio espacio B, pero conserva un refresh_token apuntando a Tienda A
+    own_store = client.post(
+        "/api/auth/create-store",
+        headers={"Authorization": f"Bearer {guest_On_A_access}"},
+        json={"store_name": "Espacio Propio Invitado"},
+    )
+    assert own_store.status_code == 201
+
+    # Dueño A expulsa al invitado de Tienda A
+    members = client.get("/api/team/members", headers=owner_hdr).json()["items"]
+    guest_member = next(m for m in members if m["user"]["email"] == "guest_ws@example.com")
+    del_res = client.delete(f"/api/team/members/{guest_member['id']}", headers=owner_hdr)
+    assert del_res.status_code == 204
+
+    # wait: revoke_all_for_membership revoca los tokens vinculados a Tienda A,
+    # pero el token del Espacio Propio Invitado sigue 100% activo
+    revoked_a = client.post("/api/auth/refresh", json={"refresh_token": guest_On_A_refresh})
+    assert revoked_a.status_code == 401
+
+    own_refresh = own_store.json()["tokens"]["refresh_token"]
+    active_b = client.post("/api/auth/refresh", json={"refresh_token": own_refresh})
+    assert active_b.status_code == 200
+    assert active_b.json()["active_tenant"]["name"] == "Espacio Propio Invitado"
 
 
 def test_brute_force_account_lockout(client: TestClient) -> None:

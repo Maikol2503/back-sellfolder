@@ -331,6 +331,19 @@ class NotificationService:
             )
         self.db.commit()
 
+    def send_test_push(self, ctx: AuthContext) -> dict[str, int]:
+        """Envía una notificación Web Push real de prueba a todos los dispositivos del usuario."""
+        sent = self._send_web_push(
+            tenant_id=ctx.tenant.id,
+            user_id=ctx.user.id,
+            title="SellFolder · Aviso de prueba",
+            body="Las notificaciones en segundo plano están activas en este dispositivo.",
+            url="/notifications",
+            tag=f"sf-test-{ctx.user.id}",
+        )
+        self.db.commit()
+        return {"sent_count": sent}
+
     def delete_push_subscription(self, ctx: AuthContext, endpoint: str) -> None:
         (
             self.db.query(PushSubscription)
@@ -349,33 +362,35 @@ class NotificationService:
         title: str,
         body: str,
         url: str = "/notifications",
-    ) -> None:
+        tag: Optional[str] = None,
+    ) -> int:
         if webpush is None:
-            return
-        priv = (settings.VAPID_PRIVATE_KEY or "").strip()
+            logger.warning("pywebpush no está instalado; omitiendo envío Web Push.")
+            return 0
+        priv = (settings.VAPID_PRIVATE_KEY or "").strip().replace("\\n", "\n")
         if not priv:
-            return
+            logger.warning("VAPID_PRIVATE_KEY no configurada; omitiendo envío Web Push.")
+            return 0
 
+        # Buscar todas las suscripciones activas del usuario (puede estar viendo otro espacio en ese momento)
         subs = (
             self.db.query(PushSubscription)
-            .filter(
-                PushSubscription.tenant_id == tenant_id,
-                PushSubscription.user_id == user_id,
-            )
+            .filter(PushSubscription.user_id == user_id)
             .all()
         )
         if not subs:
-            return
+            return 0
 
         payload_json = json.dumps(
             {
                 "title": title,
                 "body": body,
                 "url": url,
-                "tag": f"sf-{tenant_id}-{user_id}",
+                "tag": tag or f"sf-{tenant_id}-{user_id}",
             }
         )
         claim = (settings.VAPID_CLAIM_EMAIL or "mailto:soporte@sellfolder.com").strip()
+        sent_count = 0
         for sub in subs:
             try:
                 webpush(
@@ -390,7 +405,9 @@ class NotificationService:
                     vapid_private_key=priv,
                     vapid_claims={"sub": claim},
                     ttl=86400,
+                    headers={"Urgency": "high"},
                 )
+                sent_count += 1
             except WebPushException as exc:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
                 if status_code in (404, 410):
@@ -399,3 +416,4 @@ class NotificationService:
                     logger.warning("Error enviando Web Push a %s: %s", user_id, exc)
             except Exception as exc:
                 logger.warning("Error inesperado enviando Web Push: %s", exc)
+        return sent_count

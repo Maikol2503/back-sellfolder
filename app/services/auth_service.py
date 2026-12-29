@@ -80,7 +80,7 @@ class AuthService:
         )
         raw_refresh, refresh_hash = generate_opaque_token()
         refresh_expires_at = datetime.now(timezone.utc) + timedelta(
-            days=settings.REFRESH_TOKEN_EXPIRE_DAYS
+            days=settings.effective_refresh_token_expire_days
         )
 
         self.refresh_tokens.create(
@@ -691,19 +691,9 @@ class AuthService:
             )
 
         if stored.revoked_at is not None:
-            # Si ya había sido rotado por otro token, alguien está intentando reutilizar un token viejo (posible robo)
-            if stored.replaced_by_token_hash is not None:
-                self.refresh_tokens.revoke_all_for_user(stored.user_id)
-                self.audit.log(
-                    action="TOKEN_REUSE_DETECTED",
-                    tenant_id=stored.tenant_id,
-                    user_id=stored.user_id,
-                    ip_address=ip_address,
-                )
-                self.db.commit()
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="La sesión fue revocada. Inicia sesión nuevamente.",
+                detail="La sesión fue cerrada. Inicia sesión nuevamente.",
             )
 
         if ensure_utc(stored.expires_at) <= now:
@@ -728,38 +718,39 @@ class AuthService:
             user_id=user.id,
         )
         if membership is None or membership.tenant is None or not membership.tenant.is_active:
-            stored.revoked_at = now
-            self.db.commit()
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Tu acceso a este espacio ya no está activo.",
-            )
+            # Si perdió acceso a ese espacio pero sigue teniendo otros espacios activos, cambia automáticamente
+            fallback_memberships = [
+                m
+                for m in self.tenants.list_active_memberships_for_user(user.id)
+                if m.tenant is not None and m.tenant.is_active
+            ]
+            if not fallback_memberships:
+                stored.revoked_at = now
+                self.db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Tu acceso a este espacio ya no está activo.",
+                )
+            membership = fallback_memberships[0]
+            stored.tenant_id = membership.tenant.id
 
-        # Rotación atómica del Refresh Token
+        # Renovación deslizante e idempotente: mantiene el mismo refresh_token activo hasta logout explícito,
+        # evitando cierres de sesión por cortes de red en móvil, peticiones concurrentes o múltiples pestañas.
         access_token, expires_in = create_access_token(
             user_id=user.id,
             tenant_id=membership.tenant.id,
         )
-        new_raw_refresh, new_refresh_hash = generate_opaque_token()
-        new_expires_at = now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-
-        stored.revoked_at = now
-        stored.replaced_by_token_hash = new_refresh_hash
-
-        self.refresh_tokens.create(
-            user_id=user.id,
-            tenant_id=membership.tenant.id,
-            token_hash=new_refresh_hash,
-            expires_at=new_expires_at,
-            ip_address=ip_address,
-            user_agent=user_agent,
-        )
+        stored.expires_at = now + timedelta(days=settings.effective_refresh_token_expire_days)
+        if ip_address:
+            stored.ip_address = ip_address
+        if user_agent:
+            stored.user_agent = user_agent[:255]
 
         self.db.commit()
 
         tokens = TokenPairRead(
             access_token=access_token,
-            refresh_token=new_raw_refresh,
+            refresh_token=raw_refresh_token,
             expires_in=expires_in,
         )
         return self._build_auth_response(tokens, user, membership.tenant, membership)

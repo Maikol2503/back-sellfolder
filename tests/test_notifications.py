@@ -154,3 +154,96 @@ def test_notifications_persist_when_product_is_sold_and_permanently_deleted(
     all_read = client.post("/api/notifications/read-all", headers=hdr_mama).json()
     assert all_read["marked_count"] == 2
     assert client.get("/api/notifications/unread-count", headers=hdr_mama).json()["unread_count"] == 0
+
+
+def test_web_push_delivers_with_high_urgency_across_workspaces_and_supports_test_endpoint(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from app.core.config import settings
+    from app.services import notification_service
+
+    monkeypatch.setattr(settings, "VAPID_PUBLIC_KEY", "test_pub_key")
+    monkeypatch.setattr(settings, "VAPID_PRIVATE_KEY", "test_priv_key")
+    monkeypatch.setattr(settings, "VAPID_CLAIM_EMAIL", "mailto:soporte@sellfolder.com")
+
+    sent_pushes: list[dict] = []
+
+    def fake_webpush(**kwargs):
+        sent_pushes.append(kwargs)
+
+    monkeypatch.setattr(notification_service, "webpush", fake_webpush)
+
+    owner = client.post(
+        "/api/auth/register",
+        json={
+            "email": "owner_push@example.com",
+            "password": "Password123",
+            "full_name": "Maikol",
+            "store_name": "Tienda Push 1",
+        },
+    ).json()
+    hdr_owner = _auth_header(owner["tokens"]["access_token"])
+
+    inv = client.post(
+        "/api/team/invitations",
+        headers=hdr_owner,
+        json={"label": "Laura", "invited_email": "laura_push@example.com"},
+    ).json()
+    laura = client.post(
+        "/api/team/invitations/accept-register",
+        json={
+            "token": inv["invite_token"],
+            "email": "laura_push@example.com",
+            "password": "Password123",
+            "full_name": "Laura",
+        },
+    ).json()
+    hdr_laura = _auth_header(laura["tokens"]["access_token"])
+
+    # Laura crea un segundo espacio y registra la suscripción push mientras está en ese otro espacio
+    laura_own = client.post(
+        "/api/auth/create-store",
+        headers=hdr_laura,
+        json={"store_name": "Espacio Laura"},
+    ).json()
+    hdr_laura_own = _auth_header(laura_own["tokens"]["access_token"])
+
+    sub_res = client.post(
+        "/api/notifications/push/subscribe",
+        headers=hdr_laura_own,
+        json={
+            "endpoint": "https://fcm.googleapis.com/fcm/send/device-1",
+            "keys": {"p256dh": "pub_key_1", "auth": "auth_1"},
+        },
+    )
+    assert sub_res.status_code == 204
+
+    # Probar endpoint /push/test
+    test_res = client.post("/api/notifications/push/test", headers=hdr_laura_own)
+    assert test_res.status_code == 200
+    assert test_res.json() == {"sent_count": 1}
+    assert len(sent_pushes) == 1
+    assert sent_pushes[0]["headers"] == {"Urgency": "high"}
+
+    # En Tienda Push 1, Laura aparta una carpeta y el dueño la marca vendida -> Laura recibe push aunque su suscripción se guardó en Espacio Laura
+    prod = client.post(
+        "/api/products",
+        headers=hdr_owner,
+        json={"code": "9090", "name": "Abrigo Lana"},
+    ).json()
+    fld = client.post(f"/api/products/{prod['id']}/folders", headers=hdr_owner, json={}).json()
+    assert client.post(f"/api/folders/{fld['id']}/take", headers=hdr_laura).status_code == 200
+
+    assert (
+        client.patch(
+            f"/api/products/{prod['id']}",
+            headers=hdr_owner,
+            json={"status": "sold"},
+        ).status_code
+        == 200
+    )
+
+    assert len(sent_pushes) == 2
+    assert sent_pushes[1]["headers"] == {"Urgency": "high"}
+    assert "9090" in sent_pushes[1]["data"]
