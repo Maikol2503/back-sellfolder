@@ -35,6 +35,9 @@ Para no perder el contexto al cambiar de chat o de agente:
 - **Aislamiento Multi-Tenant estricto**: Todo recurso pertenece a un `tenant_id`. Jamás consultar, modificar, borrar o servir archivos por `id` sin filtrar simultáneamente por `ctx.tenant.id`.
 - **Limpieza de cuentas huérfanas**: Al eliminar el último espacio de trabajo de un usuario que no pertenece a ningún otro espacio activo, limpiar su registro huérfano para permitir re-registro limpio con el mismo email.
 - **Base de datos y Alembic**: Producción corre sobre **TiDB Cloud (MySQL con TLS)**. Todo cambio de esquema debe incluir su migración en `alembic/versions/` verificando existencia con `sa.inspect(bind)` para ser idempotente.
+- **Esquemas visuales de BD obligatorios (`../estructura de la base de datos/`)**:
+  - Existen 6 diagramas oficiales en `/Users/maikol2503/sellfolder/estructura de la base de datos/`: `0_mapa_general_base_de_datos_sellfolder.png`, `1_esquema_identidad_multitienda_y_rbac.png`, `2_esquema_catalogo_atributos_ia_y_fotos_r2.png`, `3_esquema_ventas_maestros_y_empaquetado.png`, `4_esquema_notificaciones_push_y_auditoria.png` y `modelo_conceptual_sellfolder.png`.
+  - **Obligatorio ante cualquier cambio de estructura en BD** (tablas, columnas, FKs, UKs, índices o relaciones): actualizar los PNG correspondientes (incluyendo el mapa general y el modelo conceptual si aplica) y **validar explícitamente** que coinciden con `Base.metadata.tables` e inspeccionar visualmente las imágenes generadas para garantizar que no haya solapamientos, cortes ni errores antes de cerrar la tarea.
 - **Almacenamiento privado de fotos (`storage_service.py` + `image_security.py`)**: `local` en desarrollo y **Cloudflare R2 100% privado** en producción. Nunca exponer URLs públicas directas de R2; validar siempre prefijo `tenants/{tenant_id}/...` y sanear imágenes con `Pillow` (`JPG`, `PNG`, `WEBP`).
 - **Autenticación y correo (`email_service.py`)**:
   - Registro en 3 pasos con `email_verifications` (datos + OTP -> validación OTP con `setup_token` -> nombre del espacio con reanudación automática si el usuario cierra antes de completarlo).
@@ -51,4 +54,4 @@ Para no perder el contexto al cambiar de chat o de agente:
 ## 4. Terminología y Verificación
 
 - **Terminología**: Usar siempre **Producto** (`product`) y **Carpeta** (`folder`).
-- **Tests obligatorios**: Antes de cerrar cualquier cambio en `back/`, ejecutar `./.venv/bin/pytest -q` y verificar que toda la suite pasa.
+- **Tests obligatorios**: Antes de cerrar cualquier cambio en `back/`, ejecutar `./.venv/bin/pytest -q` y verificar que toda la suite pasa. Si hubo cambios de estructura de BD, verificar también la actualización y validación visual de los esquemas en `../estructura de la base de datos/`.

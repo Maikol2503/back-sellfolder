@@ -1,31 +1,47 @@
 import base64
-import json
 from typing import Optional
 
-from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import delete, select
+from fastapi import BackgroundTasks, HTTPException, UploadFile, status
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext
 from app.core.ai_defaults import DEFAULT_VINTED_AI_PROMPT
 from app.core.config import settings
+from app.core.events import resolve_task_queue, run_delete_storage_keys_job
 from app.core.image_security import (
     ImageOptimizationOptions,
     sanitize_and_strip_exif,
     sanitize_display_filename,
 )
-from app.models.audit_log import AuditLog
+from app.models.ai_prompt_template import AiPromptTemplate
+from app.models.attribute import (
+    AttributeDefinition,
+    AttributeOption,
+    ProductAttributeValue,
+)
+from app.models.audit_log import AuditLog, AuditLogChange
+from app.models.commerce_masters import TenantCarrier, TenantMarketplace
 from app.models.email_verification import EmailVerification
 from app.models.folder import Folder
-from app.models.notification import Notification
+from app.models.notification import Notification, PushSubscription
 from app.models.photo import Photo
 from app.models.product import Product
+from app.models.rbac import (
+    TenantInvitationPermission,
+    TenantMemberPermission,
+    TenantRole,
+    TenantRolePermission,
+)
 from app.models.refresh_token import RefreshToken
+from app.models.sale import Sale, SaleAttachment
+from app.models.shipment import Shipment
 from app.models.tenant import Tenant
 from app.models.tenant_invitation import TenantInvitation
 from app.models.tenant_member import TenantMember
 from app.models.tenant_settings import TenantSettings
 from app.models.user import User
+from app.repositories.ai_prompt_template_repository import AiPromptTemplateRepository
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.tenant_repository import TenantRepository
 from app.repositories.tenant_settings_repository import TenantSettingsRepository
@@ -63,7 +79,6 @@ class SettingsService:
             ai_prompt=effective_prompt,
             default_ai_prompt=DEFAULT_VINTED_AI_PROMPT,
             is_default_ai_prompt=is_default_prompt,
-            extra_settings=self.repo.parse_extra_settings(row.extra_settings),
             updated_at=row.updated_at,
         )
 
@@ -109,10 +124,21 @@ class SettingsService:
 
         if payload.reset_ai_prompt_to_default:
             row.ai_custom_prompt = None
+            default_tpl = AiPromptTemplateRepository(self.db).ensure_default_template(
+                ctx.tenant.id,
+                updated_by_user_id=ctx.user.id,
+            )
+            default_tpl.prompt_text = DEFAULT_VINTED_AI_PROMPT
+            default_tpl.updated_by_user_id = ctx.user.id
         elif "ai_custom_prompt" in fields_set:
             cleaned_prompt = (payload.ai_custom_prompt or "").strip()
+            default_tpl = AiPromptTemplateRepository(self.db).ensure_default_template(
+                ctx.tenant.id,
+                updated_by_user_id=ctx.user.id,
+            )
             if not cleaned_prompt or cleaned_prompt == DEFAULT_VINTED_AI_PROMPT.strip():
                 row.ai_custom_prompt = None
+                default_tpl.prompt_text = DEFAULT_VINTED_AI_PROMPT
             else:
                 if len(cleaned_prompt) < 20:
                     raise HTTPException(
@@ -120,18 +146,8 @@ class SettingsService:
                         detail="El prompt de IA debe tener al menos 20 caracteres.",
                     )
                 row.ai_custom_prompt = cleaned_prompt
-
-        if "extra_settings" in fields_set and payload.extra_settings is not None:
-            merged = self.repo.parse_extra_settings(row.extra_settings)
-            merged.update(payload.extra_settings)
-            # Límite defensivo de 32 KB para extra_settings
-            serialized = json.dumps(merged, ensure_ascii=False)
-            if len(serialized) > 32_768:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="El bloque de configuraciones adicionales supera el tamaño permitido.",
-                )
-            row.extra_settings = serialized
+                default_tpl.prompt_text = cleaned_prompt
+            default_tpl.updated_by_user_id = ctx.user.id
 
         row.updated_by_user_id = ctx.user.id
 
@@ -220,6 +236,7 @@ class SettingsService:
         ctx: AuthContext,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> DeleteWorkspaceResponse:
         """
         Elimina definitivamente el espacio de trabajo actual junto con:
@@ -228,27 +245,69 @@ class SettingsService:
         - Todas sus conexiones de invitados, invitaciones, sesiones, configuración y auditoría.
         """
         tenant_id = ctx.tenant.id
+        photo_key_rows = self.db.execute(
+            select(Photo.storage_key, Photo.thumb_storage_key).where(Photo.tenant_id == tenant_id)
+        ).all()
+        sale_attachment_keys = list(
+            self.db.scalars(
+                select(SaleAttachment.storage_key).where(SaleAttachment.tenant_id == tenant_id)
+            ).all()
+        )
         storage_keys = list(
-            set(
-                self.db.scalars(
-                    select(Photo.storage_key).where(Photo.tenant_id == tenant_id)
-                ).all()
-            )
+            {key for row in photo_key_rows for key in (row[0], row[1]) if key}
+            | {key for key in sale_attachment_keys if key}
         )
 
         # Borrado ordenado de todas las entidades del espacio (compatible con MySQL y SQLite)
+        audit_ids_subq = select(AuditLog.id).where(AuditLog.tenant_id == tenant_id)
+        self.db.execute(
+            delete(AuditLogChange).where(AuditLogChange.audit_log_id.in_(audit_ids_subq))
+        )
+        role_ids_subq = select(TenantRole.id).where(TenantRole.tenant_id == tenant_id)
+        self.db.execute(
+            delete(TenantRolePermission).where(TenantRolePermission.role_id.in_(role_ids_subq))
+        )
+        inv_ids_subq = select(TenantInvitation.id).where(TenantInvitation.tenant_id == tenant_id)
+        self.db.execute(
+            delete(TenantInvitationPermission).where(
+                TenantInvitationPermission.tenant_invitation_id.in_(inv_ids_subq)
+            )
+        )
+        member_ids_subq = select(TenantMember.id).where(TenantMember.tenant_id == tenant_id)
+        self.db.execute(
+            delete(TenantMemberPermission).where(
+                TenantMemberPermission.tenant_member_id.in_(member_ids_subq)
+            )
+        )
         for model in (
             Photo,
+            Notification,
+            Shipment,
+            SaleAttachment,
+            Sale,
+            ProductAttributeValue,
+            AttributeOption,
+            AttributeDefinition,
             Folder,
             Product,
-            Notification,
             TenantInvitation,
             RefreshToken,
+            AiPromptTemplate,
+            TenantMarketplace,
+            TenantCarrier,
             TenantSettings,
+            TenantRole,
             TenantMember,
             AuditLog,
         ):
             self.db.execute(delete(model).where(model.tenant_id == tenant_id))
+
+        # Conservar suscripciones Web Push del usuario para sus otras tiendas activas (SET NULL)
+        self.db.execute(
+            update(PushSubscription)
+            .where(PushSubscription.tenant_id == tenant_id)
+            .values(tenant_id=None)
+        )
 
         self.db.execute(delete(Tenant).where(Tenant.id == tenant_id))
         self.db.flush()
@@ -275,19 +334,19 @@ class SettingsService:
             # Si era su último espacio, eliminamos también su usuario para permitir un nuevo registro limpio
             self.db.execute(delete(RefreshToken).where(RefreshToken.user_id == ctx.user.id))
             self.db.execute(delete(Notification).where(Notification.recipient_user_id == ctx.user.id))
+            self.db.execute(delete(PushSubscription).where(PushSubscription.user_id == ctx.user.id))
             self.db.execute(delete(EmailVerification).where(EmailVerification.email == ctx.user.email))
             self.db.execute(delete(User).where(User.id == ctx.user.id))
 
         self.db.commit()
 
-        # Purga física de todas las imágenes en R2 / disco tras confirmar la transacción en BD
-        for key in storage_keys:
-            try:
-                verify_key_belongs_to_tenant(key, tenant_id)
-                storage_service.storage_backend.delete_file(key)
-            except Exception:
-                # No bloqueamos si algún objeto ya no existía en almacenamiento
-                pass
+        # Purga física de todas las imágenes en R2 / disco fuera del ciclo síncrono HTTP
+        if storage_keys:
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                run_delete_storage_keys_job,
+                tenant_id=tenant_id,
+                storage_keys=storage_keys,
+            )
 
         return DeleteWorkspaceResponse(
             deleted_tenant_id=tenant_id,

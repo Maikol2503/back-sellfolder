@@ -11,6 +11,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 MAX_IMAGE_PIXELS = 160_000_000
 MAX_DIMENSION_PX = 20_000
 MIN_DIMENSION_PX = 16
+THUMB_MAX_DIMENSION_PX = 400
+THUMB_WEBP_QUALITY = 76
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
@@ -34,6 +36,15 @@ class SanitizedImage:
     original_width: int
     original_height: int
     sha256_hash: str
+
+
+@dataclass
+class SanitizedThumbnail:
+    content: bytes
+    mime_type: str
+    extension: str
+    width: int
+    height: int
 
 
 def _has_allowed_magic_bytes(raw_bytes: bytes) -> bool:
@@ -227,3 +238,36 @@ def sanitize_and_strip_exif(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="El archivo está dañado o no es una imagen válida.",
         ) from exc
+
+
+def generate_webp_thumbnail(
+    image_bytes: bytes,
+    max_dimension_px: int = THUMB_MAX_DIMENSION_PX,
+    quality: int = THUMB_WEBP_QUALITY,
+) -> SanitizedThumbnail:
+    """
+    Genera una variante ligera WebP (máx. 400px manteniendo proporción, sin EXIF)
+    pensada para listados móviles rápidos y entrega desde Cloudflare R2.
+    """
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img.load()
+        transposed = ImageOps.exif_transpose(img)
+        if _has_transparency(transposed):
+            thumb_img = transposed.convert("RGBA")
+        else:
+            thumb_img = transposed.convert("RGB")
+
+        thumb_img.thumbnail(
+            (max_dimension_px, max_dimension_px),
+            Image.Resampling.LANCZOS,
+        )
+        width, height = thumb_img.size
+        buf = io.BytesIO()
+        thumb_img.save(buf, format="WEBP", quality=quality, method=5)
+        return SanitizedThumbnail(
+            content=buf.getvalue(),
+            mime_type="image/webp",
+            extension="webp",
+            width=width,
+            height=height,
+        )

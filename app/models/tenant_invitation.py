@@ -86,3 +86,8 @@ class TenantInvitation(Base):
     )
 
     tenant = relationship("Tenant")
+    invitation_permissions = relationship(
+        "TenantInvitationPermission",
+        back_populates="invitation",
+        cascade="all, delete-orphan",
+    )

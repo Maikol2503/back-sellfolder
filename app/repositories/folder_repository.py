@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.folder import Folder
@@ -105,6 +106,41 @@ class FolderRepository:
         self.db.add(folder)
         self.db.flush()
         return folder
+
+    def create_with_next_number(
+        self,
+        tenant_id: str,
+        product_id: str,
+        created_by_user_id: str,
+        title: str,
+        description: str,
+        price: Decimal,
+        label: Optional[str] = None,
+        max_attempts: int = 3,
+    ) -> Folder:
+        """
+        Asigna el siguiente folder_number disponible y protege contra colisiones concurrentes
+        sobre UNIQUE(product_id, folder_number) reintentando con SAVEPOINT.
+        """
+        last_error: Optional[IntegrityError] = None
+        for _ in range(max_attempts):
+            next_num = self.next_folder_number(tenant_id, product_id)
+            try:
+                with self.db.begin_nested():
+                    return self.create(
+                        tenant_id=tenant_id,
+                        product_id=product_id,
+                        created_by_user_id=created_by_user_id,
+                        folder_number=next_num,
+                        title=title,
+                        description=description,
+                        price=price,
+                        label=label,
+                    )
+            except IntegrityError as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error
 
     def atomic_take(
         self,

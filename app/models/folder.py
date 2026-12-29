@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Optional
 import uuid
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, SoftDeleteMixin, TimestampMixin
@@ -13,6 +13,20 @@ class Folder(Base, TimestampMixin, SoftDeleteMixin):
     """Carpeta de un producto (con archivos/fotos, título, descripción y precio únicos para publicar)."""
 
     __tablename__ = "folders"
+    __table_args__ = (
+        UniqueConstraint(
+            "product_id",
+            "folder_number",
+            name="uq_folders_product_folder_number",
+        ),
+        Index(
+            "ix_folders_tenant_product_deleted_number",
+            "tenant_id",
+            "product_id",
+            "deleted_at",
+            "folder_number",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),

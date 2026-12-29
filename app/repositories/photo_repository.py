@@ -221,6 +221,7 @@ class PhotoRepository:
         height: int,
         position: int,
         sha256_hash: str,
+        thumb_storage_key: Optional[str] = None,
     ) -> Photo:
         photo = Photo(
             tenant_id=tenant_id,
@@ -228,6 +229,7 @@ class PhotoRepository:
             folder_id=folder_id,
             uploaded_by_user_id=uploaded_by_user_id,
             storage_key=storage_key,
+            thumb_storage_key=thumb_storage_key,
             original_filename=original_filename,
             mime_type=mime_type,
             file_size_bytes=file_size_bytes,

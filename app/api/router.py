@@ -4,25 +4,21 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.routes.audit import router as audit_router
-from app.api.routes.auth import router as auth_router
-from app.api.routes.folders import router as folders_router
-from app.api.routes.notifications import router as notifications_router
-from app.api.routes.photos import router as photos_router
-from app.api.routes.products import router as products_router
-from app.api.routes.settings import router as settings_router
-from app.api.routes.team import router as team_router
 from app.db.session import get_db
+from app.modules.audit.router import router as audit_router
+from app.modules.catalog.router import router as catalog_router
+from app.modules.fulfillment.router import router as fulfillment_router
+from app.modules.identity.router import router as identity_router
+from app.modules.notifications.router import router as notifications_router
+from app.modules.sales.router import router as sales_router
 
 api_router = APIRouter()
-api_router.include_router(auth_router)
-api_router.include_router(team_router)
-api_router.include_router(products_router)
-api_router.include_router(folders_router)
-api_router.include_router(photos_router)
+api_router.include_router(identity_router)
+api_router.include_router(catalog_router)
+api_router.include_router(sales_router)
+api_router.include_router(fulfillment_router)
 api_router.include_router(notifications_router)
 api_router.include_router(audit_router)
-api_router.include_router(settings_router)
 
 
 @api_router.get("/health", tags=["health"])

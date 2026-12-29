@@ -1,11 +1,15 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, get_current_context, require_owner, require_permission
 from app.core.rate_limit import get_client_ip, rate_limit
 from app.db.session import get_db
+from app.schemas.attribute import (
+    ProductAttributesBulkUpdateRequest,
+    ProductAttributeValueRead,
+)
 from app.schemas.catalog import (
     CreateFolderRequest,
     CreateProductRequest,
@@ -18,6 +22,7 @@ from app.schemas.catalog import (
     UpdateProductRequest,
     UpdateProductStatusRequest,
 )
+from app.services.attribute_service import AttributeService
 from app.services.catalog_service import CatalogService
 from app.services.photo_service import PhotoService
 
@@ -32,8 +37,13 @@ def list_products(
     taken_by_user_id: Optional[str] = Query(default=None, max_length=36, description="Filtrar productos apartados por un usuario ('me' o user_id)"),
     is_published: Optional[bool] = Query(default=None, description="Filtrar carpetas apartadas pendientes de publicar (false) o ya publicadas (true)"),
     only_trashed: bool = Query(default=False, description="Ver productos en la papelera"),
+    attr: Optional[list[str]] = Query(
+        default=None,
+        description="Filtrar por atributos dinámicos ('codigo:valor' o 'codigo:gte:16')",
+    ),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    cursor: Optional[str] = Query(default=None, description="Cursor opaco de keyset pagination"),
     ctx: AuthContext = Depends(require_permission("can_view")),
     db: Session = Depends(get_db),
 ) -> ProductListResponse:
@@ -46,8 +56,10 @@ def list_products(
         taken_by_user_id=resolved_taken_by,
         is_published=is_published,
         only_trashed=only_trashed,
+        attrs=attr,
         limit=limit,
         offset=offset,
+        cursor=cursor,
     )
 
 
@@ -108,6 +120,7 @@ def update_product_status(
     product_id: str,
     payload: UpdateProductStatusRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(get_current_context),
     db: Session = Depends(get_db),
 ) -> ProductDetailRead:
@@ -116,6 +129,7 @@ def update_product_status(
         product_id=product_id,
         next_status=payload.status,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
 
 
@@ -124,6 +138,7 @@ def update_product(
     product_id: str,
     payload: UpdateProductRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_permission("can_edit")),
     db: Session = Depends(get_db),
 ) -> ProductDetailRead:
@@ -132,6 +147,7 @@ def update_product(
         product_id=product_id,
         payload=payload,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
 
 
@@ -139,6 +155,7 @@ def update_product(
 def trash_product(
     product_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_permission("can_delete")),
     db: Session = Depends(get_db),
 ) -> Response:
@@ -146,6 +163,7 @@ def trash_product(
         ctx=ctx,
         product_id=product_id,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -168,6 +186,7 @@ def restore_product(
 def permanent_delete_product(
     product_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_owner),
     db: Session = Depends(get_db),
 ) -> Response:
@@ -175,6 +194,7 @@ def permanent_delete_product(
         ctx=ctx,
         product_id=product_id,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -238,6 +258,33 @@ def create_folder(
     db: Session = Depends(get_db),
 ) -> FolderRead:
     return CatalogService(db).create_folder(
+        ctx=ctx,
+        product_id=product_id,
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.get("/{product_id}/attributes", response_model=list[ProductAttributeValueRead])
+def list_product_attributes(
+    product_id: str,
+    ctx: AuthContext = Depends(require_permission("catalog:view")),
+    db: Session = Depends(get_db),
+) -> list[ProductAttributeValueRead]:
+    """Devuelve los valores de atributos dinámicos asignados al producto."""
+    return AttributeService(db).list_product_values(ctx=ctx, product_id=product_id)
+
+
+@router.put("/{product_id}/attributes", response_model=list[ProductAttributeValueRead])
+def set_product_attributes(
+    product_id: str,
+    payload: ProductAttributesBulkUpdateRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_permission("catalog:edit")),
+    db: Session = Depends(get_db),
+) -> list[ProductAttributeValueRead]:
+    """Asigna o actualiza atributos dinámicos tipados de un producto."""
+    return AttributeService(db).set_product_values(
         ctx=ctx,
         product_id=product_id,
         payload=payload,

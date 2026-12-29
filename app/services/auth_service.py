@@ -5,8 +5,13 @@ from typing import Optional
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import AuthContext
+from app.api.deps import AuthContext, resolve_member_scopes
 from app.core.config import settings
+from app.core.permissions import (
+    legacy_flags_to_scopes,
+    ordered_scopes,
+    scopes_to_legacy_flags,
+)
 from app.core.security import (
     DUMMY_PASSWORD_HASH,
     create_access_token,
@@ -23,6 +28,7 @@ from app.models.user import User
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.email_verification_repository import EmailVerificationRepository
 from app.repositories.invitation_repository import InvitationRepository
+from app.repositories.rbac_repository import RbacRepository
 from app.repositories.refresh_token_repository import RefreshTokenRepository
 from app.repositories.tenant_repository import TenantRepository
 from app.repositories.user_repository import UserRepository
@@ -63,6 +69,7 @@ class AuthService:
         self.users = UserRepository(db)
         self.tenants = TenantRepository(db)
         self.invitations = InvitationRepository(db)
+        self.rbac = RbacRepository(db)
         self.refresh_tokens = RefreshTokenRepository(db)
         self.email_verifications = EmailVerificationRepository(db)
         self.audit = AuditRepository(db)
@@ -98,12 +105,50 @@ class AuthService:
             expires_in=expires_in,
         )
 
+    def _build_permissions_read(self, membership: TenantMember) -> PermissionsRead:
+        scopes = ordered_scopes(resolve_member_scopes(self.db, membership))
+        if membership.is_owner:
+            return PermissionsRead(
+                is_owner=True,
+                can_view=True,
+                can_take=True,
+                can_delete=True,
+                can_create=True,
+                can_edit=True,
+                can_manage_team=True,
+                scopes=scopes,
+            )
+        flags = scopes_to_legacy_flags(scopes)
+        return PermissionsRead(
+            is_owner=False,
+            can_view=flags["can_view"],
+            can_take=flags["can_take"],
+            can_delete=flags["can_delete"],
+            can_create=flags["can_create"],
+            can_edit=flags["can_edit"],
+            can_manage_team=flags["can_manage_team"],
+            scopes=scopes,
+        )
+
+    def _resolve_invitation_scopes(self, inv) -> set[str]:
+        bridge = self.rbac.get_invitation_permission_codes(inv.id)
+        if bridge:
+            return bridge
+        return legacy_flags_to_scopes(
+            can_view=inv.can_view,
+            can_take=inv.can_take,
+            can_delete=inv.can_delete,
+            can_create=inv.can_create,
+            can_edit=inv.can_edit,
+            can_manage_team=inv.can_manage_team,
+        )
+
     def _list_store_summaries(self, user_id: str) -> list[MembershipSummaryRead]:
         memberships = self.tenants.list_active_memberships_for_user(user_id)
         return [
             MembershipSummaryRead(
                 tenant=TenantRead.model_validate(m.tenant),
-                permissions=PermissionsRead.model_validate(m),
+                permissions=self._build_permissions_read(m),
             )
             for m in memberships
             if m.tenant is not None
@@ -120,7 +165,7 @@ class AuthService:
             tokens=tokens,
             user=UserRead.model_validate(user),
             active_tenant=TenantRead.model_validate(tenant),
-            permissions=PermissionsRead.model_validate(membership),
+            permissions=self._build_permissions_read(membership),
             available_stores=self._list_store_summaries(user.id),
         )
 
@@ -177,28 +222,27 @@ class AuthService:
                 tenant_id=inv.tenant_id,
                 user_id=user.id,
             )
+            inv_scopes = self._resolve_invitation_scopes(inv)
+            inv_flags = scopes_to_legacy_flags(inv_scopes)
             if existing_member is None:
                 self.tenants.create_member(
                     tenant_id=inv.tenant_id,
                     user_id=user.id,
-                    can_view=inv.can_view,
-                    can_take=inv.can_take,
-                    can_delete=inv.can_delete,
-                    can_create=inv.can_create,
-                    can_edit=inv.can_edit,
-                    can_manage_team=inv.can_manage_team,
+                    scopes=inv_scopes,
                 )
                 inv.uses_count += 1
                 inv.accepted_by_user_id = user.id
                 inv.accepted_at = now
             elif not existing_member.is_active:
                 existing_member.is_active = True
-                existing_member.can_view = inv.can_view
-                existing_member.can_take = inv.can_take
-                existing_member.can_delete = inv.can_delete
-                existing_member.can_create = inv.can_create
-                existing_member.can_edit = inv.can_edit
-                existing_member.can_manage_team = inv.can_manage_team
+                existing_member.can_view = inv_flags["can_view"]
+                existing_member.can_take = inv_flags["can_take"]
+                existing_member.can_delete = inv_flags["can_delete"]
+                existing_member.can_create = inv_flags["can_create"]
+                existing_member.can_edit = inv_flags["can_edit"]
+                existing_member.can_manage_team = inv_flags["can_manage_team"]
+                self.rbac.seed_global_permissions()
+                self.rbac.set_member_permissions(existing_member.id, inv_scopes)
                 inv.uses_count += 1
                 inv.accepted_by_user_id = user.id
                 inv.accepted_at = now
@@ -814,7 +858,7 @@ class AuthService:
         return MeResponse(
             user=UserRead.model_validate(ctx.user),
             active_tenant=TenantRead.model_validate(ctx.tenant),
-            permissions=PermissionsRead.model_validate(ctx.membership),
+            permissions=self._build_permissions_read(ctx.membership),
             available_stores=self._list_store_summaries(ctx.user.id),
         )
 
@@ -900,28 +944,27 @@ class AuthService:
                 user.last_login_at = now
 
             existing_member = self.tenants.get_membership_any_status(inv.tenant_id, user.id)
+            inv_scopes = self._resolve_invitation_scopes(inv)
+            inv_flags = scopes_to_legacy_flags(inv_scopes)
             if existing_member is None:
                 membership = self.tenants.create_member(
                     tenant_id=inv.tenant_id,
                     user_id=user.id,
-                    can_view=inv.can_view,
-                    can_take=inv.can_take,
-                    can_delete=inv.can_delete,
-                    can_create=inv.can_create,
-                    can_edit=inv.can_edit,
-                    can_manage_team=inv.can_manage_team,
+                    scopes=inv_scopes,
                 )
                 inv.uses_count += 1
                 inv.accepted_by_user_id = user.id
                 inv.accepted_at = now
             elif not existing_member.is_active:
                 existing_member.is_active = True
-                existing_member.can_view = inv.can_view
-                existing_member.can_take = inv.can_take
-                existing_member.can_delete = inv.can_delete
-                existing_member.can_create = inv.can_create
-                existing_member.can_edit = inv.can_edit
-                existing_member.can_manage_team = inv.can_manage_team
+                existing_member.can_view = inv_flags["can_view"]
+                existing_member.can_take = inv_flags["can_take"]
+                existing_member.can_delete = inv_flags["can_delete"]
+                existing_member.can_create = inv_flags["can_create"]
+                existing_member.can_edit = inv_flags["can_edit"]
+                existing_member.can_manage_team = inv_flags["can_manage_team"]
+                self.rbac.seed_global_permissions()
+                self.rbac.set_member_permissions(existing_member.id, inv_scopes)
                 inv.uses_count += 1
                 inv.accepted_by_user_id = user.id
                 inv.accepted_at = now

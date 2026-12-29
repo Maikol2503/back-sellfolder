@@ -23,6 +23,8 @@ class CreateInvitationRequest(BaseModel):
     can_create: bool = False
     can_edit: bool = False
     can_manage_team: bool = False
+    # Scopes RBAC granulares opcionales (si se envían, tienen prioridad y sincronizan los flags legacy)
+    scopes: Optional[list[str]] = None
 
 
 class InvitationRead(BaseModel):
@@ -35,6 +37,7 @@ class InvitationRead(BaseModel):
     can_create: bool
     can_edit: bool
     can_manage_team: bool
+    scopes: list[str] = Field(default_factory=list)
     max_uses: Optional[int] = None
     uses_count: int
     expires_at: Optional[datetime] = None
@@ -120,6 +123,7 @@ class TeamMemberRead(BaseModel):
     can_create: bool
     can_edit: bool
     can_manage_team: bool
+    scopes: list[str] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -139,6 +143,7 @@ class UpdateMemberPermissionsRequest(BaseModel):
     can_create: Optional[bool] = None
     can_edit: Optional[bool] = None
     can_manage_team: Optional[bool] = None
+    scopes: Optional[list[str]] = None
 
 
 class UpdateInvitationPermissionsRequest(BaseModel):
@@ -149,3 +154,26 @@ class UpdateInvitationPermissionsRequest(BaseModel):
     can_create: Optional[bool] = None
     can_edit: Optional[bool] = None
     can_manage_team: Optional[bool] = None
+    scopes: Optional[list[str]] = None
+
+
+class PermissionCatalogItemRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    code: str
+    module: str
+    description: str
+
+
+class TenantRoleRead(BaseModel):
+    id: str
+    code: str
+    name: str
+    description: Optional[str] = None
+    is_system: bool
+    scopes: list[str] = Field(default_factory=list)
+
+
+class TeamRbacMetaResponse(BaseModel):
+    permissions: list[PermissionCatalogItemRead]
+    roles: list[TenantRoleRead]

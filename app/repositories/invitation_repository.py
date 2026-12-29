@@ -1,10 +1,12 @@
 from datetime import datetime
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.permissions import legacy_flags_to_scopes, scopes_to_legacy_flags
 from app.models.tenant_invitation import TenantInvitation
+from app.repositories.rbac_repository import RbacRepository
 
 
 class InvitationRepository:
@@ -26,7 +28,27 @@ class InvitationRepository:
         can_create: bool = False,
         can_edit: bool = False,
         can_manage_team: bool = False,
+        scopes: Optional[Iterable[str]] = None,
     ) -> TenantInvitation:
+        if scopes is not None:
+            resolved_scopes = set(scopes)
+            flags = scopes_to_legacy_flags(resolved_scopes)
+            can_view = flags["can_view"]
+            can_take = flags["can_take"]
+            can_delete = flags["can_delete"]
+            can_create = flags["can_create"]
+            can_edit = flags["can_edit"]
+            can_manage_team = flags["can_manage_team"]
+        else:
+            resolved_scopes = legacy_flags_to_scopes(
+                can_view=can_view,
+                can_take=can_take,
+                can_delete=can_delete,
+                can_create=can_create,
+                can_edit=can_edit,
+                can_manage_team=can_manage_team,
+            )
+
         invitation = TenantInvitation(
             tenant_id=tenant_id,
             created_by_user_id=created_by_user_id,
@@ -44,6 +66,10 @@ class InvitationRepository:
         )
         self.db.add(invitation)
         self.db.flush()
+
+        rbac = RbacRepository(self.db)
+        rbac.seed_global_permissions()
+        rbac.set_invitation_permissions(invitation.id, resolved_scopes)
         return invitation
 
     def get_by_hash(self, token_hash: str) -> Optional[TenantInvitation]:

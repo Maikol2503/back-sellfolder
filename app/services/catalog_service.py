@@ -1,14 +1,26 @@
-from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Optional
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Optional
 
-from fastapi import HTTPException, status
-from sqlalchemy import update
-from sqlalchemy.orm import Session
+from fastapi import BackgroundTasks, HTTPException, status
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import AuthContext
+from app.core.events import (
+    ProductDeleted,
+    ProductMarkedSold,
+    event_bus,
+    resolve_task_queue,
+    run_delete_storage_keys_job,
+)
+from app.models.attribute import AttributeDefinition
 from app.models.folder import Folder
 from app.models.product import Product
+from app.modules.fulfillment.sse import fulfillment_stream_broker
+from app.modules.sales.models import Sale
+from app.repositories.attribute_repository import AttributeRepository
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.folder_repository import FolderRepository
 from app.repositories.photo_repository import PhotoRepository
@@ -27,7 +39,8 @@ from app.schemas.catalog import (
     UpdateFolderRequest,
     UpdateProductRequest,
 )
-from app.services.notification_service import NotificationService
+from app.services.attribute_service import to_product_attribute_value_read
+from app.services.notification_service import NotificationDispatchBatch, NotificationService
 from app.services.storage_service import storage_backend
 
 
@@ -35,6 +48,7 @@ class CatalogService:
     def __init__(self, db: Session) -> None:
         self.db = db
         self.products = ProductRepository(db)
+        self.attributes = AttributeRepository(db)
         self.folders = FolderRepository(db)
         self.photos = PhotoRepository(db)
         self.audit = AuditRepository(db)
@@ -111,6 +125,10 @@ class CatalogService:
             limit=100,
             offset=0,
         )
+        attr_rows = self.attributes.list_product_values(
+            tenant_id=tenant_id,
+            product_id=product.id,
+        )
         page_folders, page_total = self.folders.list_for_product(
             tenant_id=tenant_id,
             product_id=product.id,
@@ -136,6 +154,7 @@ class CatalogService:
             description=product.description,
             notes=product.notes,
             loose_photos=[PhotoRead.model_validate(p) for p in loose_rows],
+            attributes=[to_product_attribute_value_read(r) for r in attr_rows],
             folders=[self._to_folder_read(f) for f in page_folders],
             folders_total=page_total,
             folders_limit=folders_limit,
@@ -144,6 +163,37 @@ class CatalogService:
         )
 
     # ---------------- PRODUCTOS (PRODUCTS) ----------------
+    # Regla de unicidad y reutilización de SKU (UNIQUE(tenant_id, code)):
+    # 1. El SKU (code) es único por tienda tanto para productos activos como en papelera
+    #    (deleted_at IS NOT NULL). Mantenerlo reservado en papelera garantiza que restaurar
+    #    un producto o sus fotos nunca falle por colisión con otro producto activo.
+    # 2. Se permiten múltiples productos sin SKU (code IS NULL) dentro de la misma tienda.
+    # 3. Para reutilizar un SKU de un producto en papelera, el propietario debe:
+    #    (a) restaurarlo y reutilizarlo o editar/vaciar su código, o
+    #    (b) eliminarlo definitivamente (permanent_delete_product / borrado definitivo de todas
+    #        sus fotos en papelera / empty_trash), lo que libera el SKU de inmediato.
+
+    def _assert_product_code_available(
+        self,
+        tenant_id: str,
+        code: str,
+        exclude_product_id: Optional[str] = None,
+    ) -> None:
+        existing = self.products.get_by_code_any_status(tenant_id, code)
+        if existing is None or (exclude_product_id is not None and existing.id == exclude_product_id):
+            return
+        if existing.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"El código '{code}' está reservado por un producto en la papelera. "
+                    "Restáuralo, cambia su código o elimínalo definitivamente (o vacía la papelera) para reutilizarlo."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Ya existe un producto activo con el código '{code}' en tu espacio.",
+        )
 
     def create_product(
         self,
@@ -154,44 +204,122 @@ class CatalogService:
         raw_code = (payload.code or "").strip()
         final_code: Optional[str] = None
         if raw_code:
-            existing = self.products.get_by_code_any_status(ctx.tenant.id, raw_code)
-            if existing is not None:
-                if existing.deleted_at is not None:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"El código '{raw_code}' ya existe en la papelera. Restáuralo o elimínalo definitivamente.",
-                    )
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Ya existe un producto con el código '{raw_code}' en tu espacio.",
-                )
+            self._assert_product_code_available(ctx.tenant.id, raw_code)
             final_code = raw_code
 
         raw_name = (payload.name or "").strip()
         final_name: Optional[str] = raw_name if raw_name else None
 
-        product = self.products.create(
-            tenant_id=ctx.tenant.id,
-            created_by_user_id=ctx.user.id,
-            code=final_code,
-            name=final_name,
-            description=payload.description,
-            size=payload.size,
-            brand=payload.brand,
-            base_price=payload.base_price,
-            notes=payload.notes,
-        )
-        self.audit.log(
-            action="PRODUCT_CREATED",
-            tenant_id=ctx.tenant.id,
-            user_id=ctx.user.id,
-            entity_type="product",
-            entity_id=product.id,
-            details={"code": product.code, "name": product.name},
-            ip_address=ip_address,
-        )
-        self.db.commit()
+        try:
+            product = self.products.create(
+                tenant_id=ctx.tenant.id,
+                created_by_user_id=ctx.user.id,
+                code=final_code,
+                name=final_name,
+                description=payload.description,
+                size=payload.size,
+                brand=payload.brand,
+                base_price=payload.base_price,
+                notes=payload.notes,
+            )
+            self.audit.log(
+                action="PRODUCT_CREATED",
+                tenant_id=ctx.tenant.id,
+                user_id=ctx.user.id,
+                entity_type="product",
+                entity_id=product.id,
+                details={"code": product.code, "name": product.name},
+                ip_address=ip_address,
+            )
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            if final_code:
+                self._assert_product_code_available(ctx.tenant.id, final_code)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conflicto de unicidad al crear el producto. Inténtalo de nuevo.",
+            ) from exc
         return self._build_product_detail(ctx.tenant.id, product)
+
+    def _parse_attribute_filters(
+        self,
+        tenant_id: str,
+        raw_attrs: Optional[list[str]],
+    ) -> list[tuple[Optional[AttributeDefinition], str, Any]]:
+        if not raw_attrs:
+            return []
+
+        valid_ops = {"eq", "gte", "lte", "gt", "lt"}
+        parsed: list[tuple[Optional[AttributeDefinition], str, Any]] = []
+
+        for raw in raw_attrs:
+            expr = (raw or "").strip()
+            if not expr or ":" not in expr:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Formato de filtro 'attr' inválido. Usa 'codigo:valor' o 'codigo:op:valor'.",
+                )
+            parts = expr.split(":", 2)
+            if len(parts) == 3 and parts[1] in valid_ops:
+                code, op_name, raw_val = parts[0].strip().lower(), parts[1], parts[2].strip()
+            else:
+                code, raw_val = expr.split(":", 1)
+                code, op_name, raw_val = code.strip().lower(), "eq", raw_val.strip()
+
+            defn = self.attributes.get_definition_by_code(tenant_id, "product", code)
+            if defn is None or not defn.is_filterable:
+                parsed.append((None, op_name, None))
+                continue
+
+            if defn.data_type == "select":
+                if op_name != "eq":
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"El atributo 'select' '{code}' solo admite igualdad exacta.",
+                    )
+                opt = self.attributes.get_option_by_value(tenant_id, defn.id, raw_val)
+                if opt is None:
+                    opt = self.attributes.get_option_by_id(tenant_id, defn.id, raw_val)
+                parsed.append((defn, "eq", opt.id if opt is not None else None))
+            elif defn.data_type == "number":
+                try:
+                    num_val = Decimal(raw_val)
+                except InvalidOperation as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Valor numérico inválido '{raw_val}' para el atributo '{code}'.",
+                    ) from exc
+                parsed.append((defn, op_name, num_val))
+            elif defn.data_type == "boolean":
+                lowered = raw_val.lower()
+                if lowered in {"true", "1", "si", "sí", "yes"}:
+                    parsed.append((defn, "eq", True))
+                elif lowered in {"false", "0", "no"}:
+                    parsed.append((defn, "eq", False))
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Valor booleano inválido '{raw_val}' para el atributo '{code}'.",
+                    )
+            elif defn.data_type == "date":
+                try:
+                    d_val = date.fromisoformat(raw_val)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Fecha ISO inválida '{raw_val}' para el atributo '{code}'.",
+                    ) from exc
+                parsed.append((defn, op_name, d_val))
+            else:  # 'text'
+                if op_name != "eq":
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"El atributo de texto '{code}' solo admite igualdad exacta.",
+                    )
+                parsed.append((defn, "eq", raw_val))
+
+        return parsed
 
     def list_products(
         self,
@@ -202,10 +330,13 @@ class CatalogService:
         taken_by_user_id: Optional[str] = None,
         is_published: Optional[bool] = None,
         only_trashed: bool = False,
+        attrs: Optional[list[str]] = None,
         limit: int = 50,
         offset: int = 0,
+        cursor: Optional[str] = None,
     ) -> ProductListResponse:
-        items, total = self.products.list_for_tenant(
+        attr_filters = self._parse_attribute_filters(ctx.tenant.id, attrs)
+        items, total, has_more, next_cursor = self.products.list_for_tenant(
             tenant_id=ctx.tenant.id,
             q=q,
             status_filter=status_filter,
@@ -213,15 +344,18 @@ class CatalogService:
             taken_by_user_id=taken_by_user_id,
             is_published=is_published,
             only_trashed=only_trashed,
+            attr_filters=attr_filters,
             limit=limit,
             offset=offset,
+            cursor=cursor,
         )
         return ProductListResponse(
             items=[self._to_product_summary_from_stats(entry) for entry in items],
             total=total,
             limit=limit,
-            offset=offset,
-            has_more=(offset + len(items)) < total,
+            offset=0 if cursor else offset,
+            has_more=has_more,
+            next_cursor=next_cursor,
         )
 
     def get_product(
@@ -292,6 +426,7 @@ class CatalogService:
         product_id: str,
         payload: UpdateProductRequest,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> ProductDetailRead:
         product = self.products.get_by_id(ctx.tenant.id, product_id)
         if product is None:
@@ -306,12 +441,11 @@ class CatalogService:
             new_code = (payload.code or "").strip() or None
             if new_code != product.code:
                 if new_code is not None:
-                    clash = self.products.get_by_code_any_status(ctx.tenant.id, new_code)
-                    if clash is not None and clash.id != product.id:
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail=f"El código '{new_code}' ya está en uso en tu espacio.",
-                        )
+                    self._assert_product_code_available(
+                        ctx.tenant.id,
+                        new_code,
+                        exclude_product_id=product.id,
+                    )
                 product.code = new_code
 
         if "name" in fields_set:
@@ -328,16 +462,24 @@ class CatalogService:
             product.base_price = payload.base_price
         if "notes" in fields_set:
             product.notes = payload.notes.strip() if payload.notes else None
+        marked_sold_batch: Optional[NotificationDispatchBatch] = None
+        reverted_sale_ids: list[str] = []
         if "status" in fields_set and payload.status is not None:
             previous_status = product.status
             product.status = payload.status
             if previous_status != "sold" and payload.status == "sold":
-                NotificationService(self.db).notify_product_holders(
+                marked_sold_batch = NotificationService(self.db).prepare_product_holder_notifications(
                     tenant_id=ctx.tenant.id,
                     product=product,
                     actor_user_id=ctx.user.id,
                     actor_name=ctx.user.full_name,
                     event_type="PRODUCT_SOLD",
+                )
+            elif previous_status == "sold" and payload.status == "available":
+                reverted_sale_ids = self._revert_active_sales_for_product(
+                    ctx=ctx,
+                    product_id=product.id,
+                    ip_address=ip_address,
                 )
 
         self.audit.log(
@@ -349,7 +491,41 @@ class CatalogService:
             details={"code": product.code, "status": product.status},
             ip_address=ip_address,
         )
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            if "code" in fields_set and product.code:
+                self._assert_product_code_available(
+                    ctx.tenant.id,
+                    product.code,
+                    exclude_product_id=product.id,
+                )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conflicto de unicidad al actualizar el producto. Inténtalo de nuevo.",
+            ) from exc
+
+        if marked_sold_batch is not None:
+            marked_sold_batch.enqueue(db=self.db, background_tasks=background_tasks)
+            event_bus.publish(
+                ProductMarkedSold(
+                    tenant_id=ctx.tenant.id,
+                    actor_user_id=ctx.user.id,
+                    product_id=product.id,
+                    product_code=product.code,
+                    product_name=product.name,
+                    actor_name=ctx.user.full_name,
+                ),
+                background_tasks=background_tasks,
+            )
+        for reverted_sale_id in reverted_sale_ids:
+            fulfillment_stream_broker.notify(
+                ctx.tenant.id,
+                "sale_reverted",
+                sale_id=reverted_sale_id,
+            )
+
         return self._build_product_detail(ctx.tenant.id, product)
 
     def update_product_status(
@@ -358,8 +534,9 @@ class CatalogService:
         product_id: str,
         next_status: str,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> ProductDetailRead:
-        if not (ctx.membership.is_owner or ctx.membership.can_take or ctx.membership.can_edit):
+        if not (ctx.has_scope("catalog:take") or ctx.has_scope("catalog:edit")):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="No tienes permisos para cambiar el estado de venta.",
@@ -373,13 +550,21 @@ class CatalogService:
 
         previous_status = product.status
         product.status = next_status
+        marked_sold_batch: Optional[NotificationDispatchBatch] = None
+        reverted_sale_ids: list[str] = []
         if previous_status != "sold" and next_status == "sold":
-            NotificationService(self.db).notify_product_holders(
+            marked_sold_batch = NotificationService(self.db).prepare_product_holder_notifications(
                 tenant_id=ctx.tenant.id,
                 product=product,
                 actor_user_id=ctx.user.id,
                 actor_name=ctx.user.full_name,
                 event_type="PRODUCT_SOLD",
+            )
+        elif previous_status == "sold" and next_status == "available":
+            reverted_sale_ids = self._revert_active_sales_for_product(
+                ctx=ctx,
+                product_id=product.id,
+                ip_address=ip_address,
             )
 
         self.audit.log(
@@ -388,17 +573,82 @@ class CatalogService:
             user_id=ctx.user.id,
             entity_type="product",
             entity_id=product.id,
-            details={"from": previous_status, "to": next_status},
+            changes=[("status", previous_status, next_status)],
             ip_address=ip_address,
         )
         self.db.commit()
+
+        if marked_sold_batch is not None:
+            marked_sold_batch.enqueue(db=self.db, background_tasks=background_tasks)
+            event_bus.publish(
+                ProductMarkedSold(
+                    tenant_id=ctx.tenant.id,
+                    actor_user_id=ctx.user.id,
+                    product_id=product.id,
+                    product_code=product.code,
+                    product_name=product.name,
+                    actor_name=ctx.user.full_name,
+                ),
+                background_tasks=background_tasks,
+            )
+        for reverted_sale_id in reverted_sale_ids:
+            fulfillment_stream_broker.notify(
+                ctx.tenant.id,
+                "sale_reverted",
+                sale_id=reverted_sale_id,
+            )
+
         return self._build_product_detail(ctx.tenant.id, product)
+
+    def _revert_active_sales_for_product(
+        self,
+        ctx: AuthContext,
+        product_id: str,
+        ip_address: Optional[str] = None,
+    ) -> list[str]:
+        stmt = (
+            select(Sale)
+            .options(selectinload(Sale.shipment))
+            .where(
+                Sale.tenant_id == ctx.tenant.id,
+                Sale.product_id == product_id,
+                Sale.deleted_at.is_(None),
+                Sale.status != "cancelled",
+            )
+        )
+        active_sales = list(self.db.scalars(stmt).all())
+        if not active_sales:
+            return []
+
+        now = datetime.now(timezone.utc)
+        reverted_ids: list[str] = []
+        for sale in active_sales:
+            sale.status = "cancelled"
+            sale.deleted_at = now
+            if sale.shipment is not None and sale.shipment.status != "shipped":
+                sale.shipment.status = "cancelled"
+            self.audit.log(
+                action="SALE_REVERTED_PRODUCT_AVAILABLE",
+                tenant_id=ctx.tenant.id,
+                user_id=ctx.user.id,
+                entity_type="sale",
+                entity_id=sale.id,
+                details={
+                    "sale_code": sale.sale_code,
+                    "product_id": product_id,
+                    "shipment_status": sale.shipment.status if sale.shipment is not None else None,
+                },
+                ip_address=ip_address,
+            )
+            reverted_ids.append(sale.id)
+        return reverted_ids
 
     def trash_product(
         self,
         ctx: AuthContext,
         product_id: str,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         product = self.products.get_by_id(ctx.tenant.id, product_id)
         if product is None:
@@ -406,8 +656,9 @@ class CatalogService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Producto no encontrado en este espacio.",
             )
+        deleted_batch: Optional[NotificationDispatchBatch] = None
         if product.status != "sold":
-            NotificationService(self.db).notify_product_holders(
+            deleted_batch = NotificationService(self.db).prepare_product_holder_notifications(
                 tenant_id=ctx.tenant.id,
                 product=product,
                 actor_user_id=ctx.user.id,
@@ -436,6 +687,20 @@ class CatalogService:
             ip_address=ip_address,
         )
         self.db.commit()
+
+        if deleted_batch is not None:
+            deleted_batch.enqueue(db=self.db, background_tasks=background_tasks)
+        event_bus.publish(
+            ProductDeleted(
+                tenant_id=ctx.tenant.id,
+                actor_user_id=ctx.user.id,
+                product_id=product.id,
+                product_code=product.code,
+                product_name=product.name,
+                actor_name=ctx.user.full_name,
+            ),
+            background_tasks=background_tasks,
+        )
 
     def restore_product(
         self,
@@ -471,6 +736,7 @@ class CatalogService:
         ctx: AuthContext,
         product_id: str,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         product = self.products.get_with_all_files_for_delete(
             ctx.tenant.id,
@@ -481,8 +747,9 @@ class CatalogService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Producto no encontrado en este espacio.",
             )
+        deleted_batch: Optional[NotificationDispatchBatch] = None
         if product.deleted_at is None and product.status != "sold":
-            NotificationService(self.db).notify_product_holders(
+            deleted_batch = NotificationService(self.db).prepare_product_holder_notifications(
                 tenant_id=ctx.tenant.id,
                 product=product,
                 actor_user_id=ctx.user.id,
@@ -490,7 +757,15 @@ class CatalogService:
                 event_type="PRODUCT_DELETED",
             )
         code = product.code
-        storage_keys = list({p.storage_key for p in (product.all_photos or [])})
+        name = product.name
+        storage_keys = list(
+            {
+                key
+                for p in (product.all_photos or [])
+                for key in (p.storage_key, p.thumb_storage_key)
+                if key
+            }
+        )
         self.db.delete(product)
         self.audit.log(
             action="PRODUCT_PERMANENTLY_DELETED",
@@ -502,8 +777,33 @@ class CatalogService:
             ip_address=ip_address,
         )
         self.db.commit()
-        for key in storage_keys:
-            storage_backend.delete_file(key)
+
+        # Encolar primero generación de miniaturas + Web Push y después purga física en R2
+        if deleted_batch is not None:
+            deleted_batch.enqueue(
+                db=self.db,
+                background_tasks=background_tasks,
+                storage_keys_to_delete=storage_keys,
+                storage_delete_fn=storage_backend.delete_file,
+            )
+        elif storage_keys:
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                run_delete_storage_keys_job,
+                tenant_id=ctx.tenant.id,
+                storage_keys=storage_keys,
+                delete_fn=storage_backend.delete_file,
+            )
+        event_bus.publish(
+            ProductDeleted(
+                tenant_id=ctx.tenant.id,
+                actor_user_id=ctx.user.id,
+                product_id=product_id,
+                product_code=code,
+                product_name=name,
+                actor_name=ctx.user.full_name,
+            ),
+            background_tasks=background_tasks,
+        )
 
     # ---------------- CARPETAS (FOLDERS) ----------------
 
@@ -576,17 +876,22 @@ class CatalogService:
             description=clean_desc,
         )
 
-        next_num = self.folders.next_folder_number(ctx.tenant.id, product.id)
-        folder = self.folders.create(
-            tenant_id=ctx.tenant.id,
-            product_id=product.id,
-            created_by_user_id=ctx.user.id,
-            folder_number=next_num,
-            title=clean_title,
-            description=clean_desc,
-            price=payload.price if payload.price is not None else Decimal("0.00"),
-            label=payload.label,
-        )
+        try:
+            folder = self.folders.create_with_next_number(
+                tenant_id=ctx.tenant.id,
+                product_id=product.id,
+                created_by_user_id=ctx.user.id,
+                title=clean_title,
+                description=clean_desc,
+                price=payload.price if payload.price is not None else Decimal("0.00"),
+                label=payload.label,
+            )
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conflicto concurrente al asignar número de carpeta. Inténtalo de nuevo.",
+            ) from exc
 
         self.audit.log(
             action="FOLDER_CREATED",
@@ -733,7 +1038,7 @@ class CatalogService:
 
         if folder.is_taken:
             is_holder = folder.taken_by_user_id == ctx.user.id
-            is_manager = bool(ctx.membership.is_owner) or bool(ctx.membership.can_manage_team)
+            is_manager = ctx.has_scope("team:manage")
             if not is_holder and not is_manager:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -785,7 +1090,7 @@ class CatalogService:
             )
 
         is_holder = folder.taken_by_user_id == ctx.user.id
-        is_manager = bool(ctx.membership.is_owner) or bool(ctx.membership.can_manage_team)
+        is_manager = ctx.has_scope("team:manage")
         if not is_holder and not is_manager:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -873,6 +1178,7 @@ class CatalogService:
         ctx: AuthContext,
         folder_id: str,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         folder = self.folders.get_by_id(ctx.tenant.id, folder_id, include_trashed=True)
         if folder is None:
@@ -880,7 +1186,14 @@ class CatalogService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Carpeta no encontrada en este espacio.",
             )
-        storage_keys = [p.storage_key for p in (folder.photos or [])]
+        storage_keys = list(
+            {
+                key
+                for p in (folder.photos or [])
+                for key in (p.storage_key, p.thumb_storage_key)
+                if key
+            }
+        )
         self.db.delete(folder)
         self.audit.log(
             action="FOLDER_PERMANENTLY_DELETED",
@@ -891,5 +1204,10 @@ class CatalogService:
             ip_address=ip_address,
         )
         self.db.commit()
-        for key in storage_keys:
-            storage_backend.delete_file(key)
+        if storage_keys:
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                run_delete_storage_keys_job,
+                tenant_id=ctx.tenant.id,
+                storage_keys=storage_keys,
+                delete_fn=storage_backend.delete_file,
+            )

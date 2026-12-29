@@ -1,6 +1,6 @@
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, require_owner, require_permission
@@ -36,6 +36,7 @@ async def generate_folder_details_preview_with_ai(
     product_id: Optional[str] = Form(default=None),
     folder_id: Optional[str] = Form(default=None),
     extra_instructions: Optional[str] = Form(default=None),
+    template_id: Optional[str] = Form(default=None),
     ctx: AuthContext = Depends(require_permission("can_edit")),
     db: Session = Depends(get_db),
 ) -> AIGenerateFolderResponse:
@@ -60,6 +61,7 @@ async def generate_folder_details_preview_with_ai(
         product_id=product_id,
         folder_id=folder_id,
         extra_instructions=extra_instructions,
+        template_id=template_id,
     )
 
 
@@ -87,6 +89,7 @@ def generate_folder_details_with_ai(
         ctx=ctx,
         folder_id=folder_id,
         extra_instructions=payload.extra_instructions if payload else None,
+        template_id=payload.template_id if payload else None,
     )
 
 
@@ -284,6 +287,7 @@ def restore_folder(
 def permanent_delete_folder(
     folder_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_owner),
     db: Session = Depends(get_db),
 ) -> Response:
@@ -291,5 +295,6 @@ def permanent_delete_folder(
         ctx=ctx,
         folder_id=folder_id,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -161,6 +161,7 @@ class PermissionsRead(BaseModel):
     can_create: bool
     can_edit: bool
     can_manage_team: bool
+    scopes: list[str] = Field(default_factory=list)
 
 
 class TenantRead(BaseModel):

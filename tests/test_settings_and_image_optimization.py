@@ -91,7 +91,7 @@ def test_tenant_settings_extensibility_and_visually_lossless_optimization(
     assert cfg_data["image_max_dimension_px"] == 1080
     assert cfg_data["image_quality"] == 76
     assert cfg_data["image_output_format"] == "jpeg"
-    assert cfg_data["extra_settings"] == {}
+    assert "extra_settings" not in cfg_data
 
     # 2. Simulador en memoria (/api/settings/test-image): reduce drásticamente peso y compone transparencia en blanco
     heavy_png = _make_high_res_png_garment(3200, 2400)
@@ -114,7 +114,7 @@ def test_tenant_settings_extensibility_and_visually_lossless_optimization(
     assert sim["savings_percent"] > 50.0
     assert sim["preview_data_url"].startswith("data:image/jpeg;base64,")
 
-    # 3. Guardar ajustes personalizados + extra_settings extensibles (sin pisar claves previas)
+    # 3. Guardar ajustes personalizados (sin columna JSON extra_settings)
     upd_1 = client.patch(
         "/api/settings",
         headers=hdr_a,
@@ -123,33 +123,19 @@ def test_tenant_settings_extensibility_and_visually_lossless_optimization(
             "image_max_dimension_px": 1600,
             "image_quality": 85,
             "image_output_format": "webp",
-            "extra_settings": {"ai_language": "es", "vinted_footer": "Envío 24h"},
         },
     )
     assert upd_1.status_code == 200
     assert upd_1.json()["store_name"] == "Tienda Maikol Pro"
     assert upd_1.json()["image_max_dimension_px"] == 1600
     assert upd_1.json()["image_output_format"] == "webp"
-    assert upd_1.json()["extra_settings"]["ai_language"] == "es"
-
-    # Añadir nueva clave futura conserva las anteriores
-    upd_2 = client.patch(
-        "/api/settings",
-        headers=hdr_a,
-        json={"extra_settings": {"price_rounding": ".90"}},
-    )
-    assert upd_2.status_code == 200
-    assert upd_2.json()["extra_settings"] == {
-        "ai_language": "es",
-        "vinted_footer": "Envío 24h",
-        "price_rounding": ".90",
-    }
+    assert "extra_settings" not in upd_1.json()
 
     # Aislamiento multitenant: Tienda B sigue intacta con 1080px y jpeg
     cfg_b = client.get("/api/settings", headers=hdr_b).json()
     assert cfg_b["image_max_dimension_px"] == 1080
     assert cfg_b["image_output_format"] == "jpeg"
-    assert cfg_b["extra_settings"] == {}
+    assert "extra_settings" not in cfg_b
 
     # 4. Subida real a Grupo 1 en Tienda A aplica automáticamente 1600px + WebP configurado en BD
     garment = client.post("/api/products", headers=hdr_a, json={"name": "Sudadera"}).json()
@@ -216,7 +202,7 @@ def test_delete_workspace_purges_all_data_and_photos(client: TestClient) -> None
     photo_id = up[0]["id"]
     tenant_dir = storage_service.storage_backend.base_dir / "tenants" / tenant_1_id
     files_before = [p for p in tenant_dir.rglob("*") if p.is_file()]
-    assert len(files_before) == 1
+    assert len(files_before) == 2  # full + thumbs/<uuid>.webp
     assert client.get(f"/api/photos/{photo_id}/file", headers=hdr_1).status_code == 200
 
     # El propietario crea también Espacio Dos

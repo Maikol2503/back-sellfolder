@@ -117,10 +117,15 @@ def test_notifications_persist_when_product_is_sold_and_permanently_deleted(
     assert notif_novia["total"] == 1
     item_n = notif_novia["items"][0]
     assert item_n["event_type"] == "PRODUCT_SOLD"
+    assert item_n["entity_type"] == "product"
     assert item_n["product_id"] is None  # Producto ya eliminado
     assert item_n["product_code"] == "1234"
     assert item_n["product_name"] == "Chaqueta Vintage"
+    assert item_n["reference_code"] == "1234"
+    assert item_n["reference_title"] == "Chaqueta Vintage"
+    assert item_n["reference_subtitle"] == "Carpeta 1"
     assert item_n["folder_number"] == 1
+    assert item_n["actor_name"] == "Maikol"
     assert item_n["thumbnail_data_url"].startswith("data:image/jpeg;base64,")
     assert "Maikol" in item_n["message"]
     assert "Carpeta 1" in item_n["message"]
@@ -247,3 +252,149 @@ def test_web_push_delivers_with_high_urgency_across_workspaces_and_supports_test
     assert len(sent_pushes) == 2
     assert sent_pushes[1]["headers"] == {"Urgency": "high"}
     assert "9090" in sent_pushes[1]["data"]
+
+
+def test_multidomain_notifications_sale_shipment_and_migration_d4f9b2e61a08(
+    tmp_path,
+) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    import sqlalchemy as sa
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.base import Base
+    import app.models  # noqa: F401
+    from app.models.tenant import Tenant
+    from app.models.user import User
+    from app.services.notification_service import NotificationService
+
+    # 1. Verificar create_domain_notification para sale y shipment (sin JSON)
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    with SessionLocal() as db:
+        u = User(email="multi_notif@example.com", password_hash="h", full_name="Operador")
+        db.add(u)
+        db.flush()
+        t = Tenant(name="Tienda Multi", slug="tienda-multi", owner_id=u.id)
+        db.add(t)
+        db.flush()
+
+        svc = NotificationService(db)
+        sale_n = svc.create_domain_notification(
+            tenant_id=t.id,
+            recipient_user_id=u.id,
+            entity_type="sale",
+            event_type="SALE_REGISTERED",
+            title="Nueva venta #VNT-42",
+            message="Se registró una venta en Vinted.",
+            actor_user_id=u.id,
+            actor_name="Operador",
+            sale_id="sale-uuid-42",
+            reference_code="VNT-42",
+            reference_title="Chaqueta Cuero",
+            reference_subtitle="Vinted · 35.00 EUR",
+            send_push=False,
+        )
+        ship_n = svc.create_domain_notification(
+            tenant_id=t.id,
+            recipient_user_id=u.id,
+            entity_type="shipment",
+            event_type="SHIPMENT_PACKED",
+            title="Envío empaquetado #VNT-42",
+            message="El paquete quedó listo para recogida.",
+            actor_name="Pedro",
+            shipment_id="ship-uuid-42",
+            reference_code="VNT-42",
+            reference_title="Chaqueta Cuero",
+            reference_subtitle="Correos · Empaquetado",
+            send_push=False,
+        )
+        db.commit()
+
+        assert sale_n.entity_type == "sale"
+        assert sale_n.sale_id == "sale-uuid-42"
+        assert sale_n.reference_subtitle == "Vinted · 35.00 EUR"
+        assert ship_n.entity_type == "shipment"
+        assert ship_n.shipment_id == "ship-uuid-42"
+        assert ship_n.actor_name == "Pedro"
+
+    # 2. Verificar migración Alembic d4f9b2e61a08 (backfill + idempotencia + downgrade)
+    db_file = tmp_path / "notif_multidomain_migration.sqlite"
+    mig_engine = create_engine(f"sqlite:///{db_file}")
+    with mig_engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE notifications ("
+                "id VARCHAR(36) PRIMARY KEY, "
+                "tenant_id VARCHAR(36) NOT NULL, "
+                "recipient_user_id VARCHAR(36) NOT NULL, "
+                "product_id VARCHAR(36), "
+                "event_type VARCHAR(40) NOT NULL, "
+                "title VARCHAR(200) NOT NULL, "
+                "message TEXT NOT NULL, "
+                "product_code VARCHAR(64), "
+                "product_name VARCHAR(200), "
+                "folder_number INTEGER, "
+                "actor_name VARCHAR(120), "
+                "thumbnail_data_url TEXT, "
+                "is_read BOOLEAN NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO notifications "
+                "(id, tenant_id, recipient_user_id, event_type, title, message, "
+                "product_code, product_name, folder_number, actor_name, is_read) "
+                "VALUES ('n1', 't1', 'u1', 'PRODUCT_SOLD', 'Vendido', 'Msg', "
+                "'1234', 'Chaqueta', 2, 'Maikol', 0)"
+            )
+        )
+
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "d4f9b2e61a08_generalize_notifications_multidomain.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_d4f9b2e61a08", mig_path)
+    assert spec is not None and spec.loader is not None
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    def _run(fn) -> None:
+        with mig_engine.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                fn()
+
+    _run(mig.upgrade)
+    with mig_engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT entity_type, reference_code, reference_title, reference_subtitle "
+                "FROM notifications WHERE id = 'n1'"
+            )
+        ).fetchone()
+    assert row == ("product", "1234", "Chaqueta", "Carpeta 2")
+
+    # Idempotencia
+    _run(mig.upgrade)
+
+    # Downgrade limpio
+    _run(mig.downgrade)
+    cols_after = {c["name"] for c in sa.inspect(mig_engine).get_columns("notifications")}
+    for removed in (
+        "entity_type",
+        "sale_id",
+        "shipment_id",
+        "reference_code",
+        "reference_title",
+        "reference_subtitle",
+    ):
+        assert removed not in cols_after

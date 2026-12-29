@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, require_owner
@@ -66,6 +66,7 @@ async def test_image_optimization(
 @router.delete("/workspace", response_model=DeleteWorkspaceResponse)
 def delete_workspace(
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_owner),
     db: Session = Depends(get_db),
 ) -> DeleteWorkspaceResponse:
@@ -74,4 +75,5 @@ def delete_workspace(
         ctx=ctx,
         ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
+        background_tasks=background_tasks,
     )

@@ -1,5 +1,4 @@
-import json
-from typing import Any, Optional
+from typing import Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,18 +25,7 @@ class TenantSettingsRepository:
             image_max_dimension_px=1080,
             image_quality=76,
             image_output_format="jpeg",
-            extra_settings=json.dumps({}, ensure_ascii=False),
         )
         self.db.add(created)
         self.db.flush()
         return created
-
-    @staticmethod
-    def parse_extra_settings(raw: Optional[str]) -> dict[str, Any]:
-        if not raw:
-            return {}
-        try:
-            parsed = json.loads(raw)
-            return parsed if isinstance(parsed, dict) else {}
-        except (ValueError, TypeError):
-            return {}

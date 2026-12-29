@@ -4,6 +4,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.attribute import ProductAttributeValueRead
+
 ProductStatus = Literal["available", "sold", "archived"]
 
 
@@ -114,6 +116,16 @@ class PhotoRead(BaseModel):
     created_at: datetime
 
 
+class PhotoSignedUrlResponse(BaseModel):
+    photo_id: str
+    variant: Literal["thumb", "full"]
+    delivery: Literal["presigned", "proxy"]
+    url: Optional[str] = None
+    expires_in: int
+    expires_at: datetime
+    mime_type: str
+
+
 class TakenByUserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -166,6 +178,7 @@ class ProductDetailRead(ProductSummaryRead):
     description: Optional[str] = None
     notes: Optional[str]
     loose_photos: list[PhotoRead] = []
+    attributes: list[ProductAttributeValueRead] = []
     folders: list[FolderRead]
     folders_total: int
     folders_limit: int
@@ -179,6 +192,7 @@ class ProductListResponse(BaseModel):
     limit: int
     offset: int
     has_more: bool
+    next_cursor: Optional[str] = None
 
 
 class FolderListResponse(BaseModel):
@@ -198,9 +212,10 @@ class PhotoListResponse(BaseModel):
 
 
 class AIGenerateFolderRequest(BaseModel):
-    """Indicaciones opcionales del usuario para una generación/regeneración puntual."""
+    """Indicaciones opcionales y plantilla de IA elegida para una generación puntual."""
 
     extra_instructions: Optional[str] = Field(default=None, max_length=1500)
+    template_id: Optional[str] = Field(default=None, max_length=36)
 
 
 class AIGenerateFolderResponse(BaseModel):

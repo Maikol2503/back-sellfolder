@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "storage/uploads"
     MAX_UPLOAD_SIZE_MB: int = Field(default=150, ge=1, le=250)
 
+    # Rate limiting distribuido ('memory' en instancia única, 'redis' para 2+ réplicas)
+    RATE_LIMIT_BACKEND: Literal["memory", "redis"] = "memory"
+    REDIS_URL: Optional[str] = None
+    TRUST_PROXY_HEADERS: bool = False
+
     # Credenciales Cloudflare R2 (bucket 100% privado)
     R2_ACCOUNT_ID: Optional[str] = None
     R2_ACCESS_KEY_ID: Optional[str] = None

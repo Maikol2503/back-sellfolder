@@ -54,3 +54,8 @@ class TenantMember(Base, TimestampMixin):
 
     tenant = relationship("Tenant", back_populates="members")
     user = relationship("User", back_populates="memberships")
+    member_permissions = relationship(
+        "TenantMemberPermission",
+        back_populates="member",
+        cascade="all, delete-orphan",
+    )

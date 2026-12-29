@@ -1,7 +1,7 @@
 from typing import Optional
 import uuid
 
-from sqlalchemy import ForeignKey, Integer, String
+from sqlalchemy import ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, SoftDeleteMixin, TimestampMixin
@@ -11,6 +11,15 @@ class Photo(Base, TimestampMixin, SoftDeleteMixin):
     """Foto individual perteneciente a una carpeta (Folder) de un producto, almacenada sin EXIF."""
 
     __tablename__ = "photos"
+    __table_args__ = (
+        Index(
+            "ix_photos_tenant_folder_deleted_position",
+            "tenant_id",
+            "folder_id",
+            "deleted_at",
+            "position",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),
@@ -40,6 +49,12 @@ class Photo(Base, TimestampMixin, SoftDeleteMixin):
         String(255),
         unique=True,
         nullable=False,
+    )
+    # Variante ligera WebP (máx. 400px): tenants/<tenant_id>/.../thumbs/<uuid>.webp
+    thumb_storage_key: Mapped[Optional[str]] = mapped_column(
+        String(255),
+        nullable=True,
+        default=None,
     )
     original_filename: Mapped[str] = mapped_column(
         String(180),

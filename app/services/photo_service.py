@@ -1,19 +1,21 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import io
 from typing import Optional
 import uuid
 import zipfile
 
-from fastapi import HTTPException, UploadFile, status
+from fastapi import BackgroundTasks, HTTPException, UploadFile, status
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext
 from app.core.config import settings
+from app.core.events import resolve_task_queue, run_delete_storage_keys_job
 from app.core.image_security import (
     ImageOptimizationOptions,
+    generate_webp_thumbnail,
     sanitize_and_strip_exif,
     sanitize_display_filename,
 )
@@ -31,11 +33,13 @@ from app.schemas.catalog import (
     MovePhotosRequest,
     PhotoListResponse,
     PhotoRead,
+    PhotoSignedUrlResponse,
     ReorderPhotosRequest,
 )
 from app.services.storage_service import (
     StorageBackend,
     build_tenant_photo_key,
+    build_tenant_thumb_key,
     storage_backend,
     verify_key_belongs_to_tenant,
 )
@@ -43,6 +47,7 @@ from app.services.storage_service import (
 MAX_PHOTOS_PER_FOLDER = 60
 MAX_LOOSE_BATCH = 60
 READ_CHUNK_SIZE = 256 * 1024  # 256 KB
+PRESIGNED_URL_TTL_SECONDS = 360  # 6 minutos (TTL corto recomendado 5-10 min)
 
 
 @dataclass
@@ -125,6 +130,14 @@ class PhotoService:
                     file_uuid=file_uuid,
                     extension=sanitized.extension,
                 )
+                thumb = generate_webp_thumbnail(sanitized.content)
+                thumb_storage_key = build_tenant_thumb_key(
+                    tenant_id=ctx.tenant.id,
+                    product_id=product_id,
+                    folder_id=folder_id,
+                    file_uuid=file_uuid,
+                    extension=thumb.extension,
+                )
 
                 self.storage.save_bytes(
                     storage_key,
@@ -133,12 +146,20 @@ class PhotoService:
                 )
                 saved_keys.append(storage_key)
 
+                self.storage.save_bytes(
+                    thumb_storage_key,
+                    thumb.content,
+                    content_type=thumb.mime_type,
+                )
+                saved_keys.append(thumb_storage_key)
+
                 photo = self.photos.create(
                     tenant_id=ctx.tenant.id,
                     product_id=product_id,
                     folder_id=folder_id,
                     uploaded_by_user_id=ctx.user.id,
                     storage_key=storage_key,
+                    thumb_storage_key=thumb_storage_key,
                     original_filename=display_name,
                     mime_type=sanitized.mime_type,
                     file_size_bytes=len(sanitized.content),
@@ -354,7 +375,12 @@ class PhotoService:
         ordered = [by_id[pid] for pid in payload.photo_ids]
         return [PhotoRead.model_validate(p) for p in ordered]
 
-    def get_photo_file(self, ctx: AuthContext, photo_id: str) -> PhotoDownloadPayload:
+    def get_photo_file(
+        self,
+        ctx: AuthContext,
+        photo_id: str,
+        variant: str = "full",
+    ) -> PhotoDownloadPayload:
         photo = self.photos.get_by_id(ctx.tenant.id, photo_id, include_trashed=True)
         if photo is None:
             raise HTTPException(
@@ -375,23 +401,99 @@ class PhotoService:
             product = product_opt
             folder_tag = "suelta"
 
-        verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
+        use_thumb = variant == "thumb" and bool(photo.thumb_storage_key)
+        target_key = photo.thumb_storage_key if use_thumb and photo.thumb_storage_key else photo.storage_key
+        verify_key_belongs_to_tenant(target_key, ctx.tenant.id)
         try:
-            content = self.storage.read_bytes(photo.storage_key)
+            content = self.storage.read_bytes(target_key)
+            resolved_mime = "image/webp" if use_thumb else photo.mime_type
         except FileNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="El archivo de imagen no se encuentra en el almacenamiento.",
-            ) from exc
+            if use_thumb:
+                verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
+                try:
+                    content = self.storage.read_bytes(photo.storage_key)
+                    resolved_mime = photo.mime_type
+                    target_key = photo.storage_key
+                except FileNotFoundError as exc2:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="El archivo de imagen no se encuentra en el almacenamiento.",
+                    ) from exc2
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="El archivo de imagen no se encuentra en el almacenamiento.",
+                ) from exc
 
-        ext = photo.storage_key.rsplit(".", 1)[-1] if "." in photo.storage_key else "jpg"
+        ext = target_key.rsplit(".", 1)[-1] if "." in target_key else "jpg"
         code_slug = slugify_text(product.code or product.name or "producto")
         filename = f"{code_slug}_{folder_tag}_foto{photo.position:02d}.{ext}"
 
         return PhotoDownloadPayload(
             content=content,
-            mime_type=photo.mime_type,
+            mime_type=resolved_mime,
             download_filename=filename,
+        )
+
+    def get_photo_signed_url(
+        self,
+        ctx: AuthContext,
+        photo_id: str,
+        variant: str = "thumb",
+        download: bool = False,
+    ) -> PhotoSignedUrlResponse:
+        """
+        Valida AuthContext + tenant_id y genera una Presigned URL de corta vida (TTL 6 min)
+        para servir directamente `thumb` (WebP) o `full` desde Cloudflare R2 sin proxiar bytes.
+        """
+        photo = self.photos.get_by_id(ctx.tenant.id, photo_id, include_trashed=True)
+        if photo is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Foto no encontrada en este espacio.",
+            )
+
+        if photo.folder_id is not None and photo.folder is not None and photo.folder.product is not None:
+            product = photo.folder.product
+            folder_tag = f"carpeta{photo.folder.folder_number}"
+        else:
+            product_opt = self.photos.get_product_for_photo(ctx.tenant.id, photo.product_id)
+            if product_opt is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Foto no encontrada en este espacio.",
+                )
+            product = product_opt
+            folder_tag = "suelta"
+
+        use_thumb = variant == "thumb" and bool(photo.thumb_storage_key)
+        resolved_variant = "thumb" if use_thumb else "full"
+        target_key = photo.thumb_storage_key if use_thumb and photo.thumb_storage_key else photo.storage_key
+        resolved_mime = "image/webp" if use_thumb else photo.mime_type
+
+        verify_key_belongs_to_tenant(target_key, ctx.tenant.id)
+
+        ext = target_key.rsplit(".", 1)[-1] if "." in target_key else "jpg"
+        code_slug = slugify_text(product.code or product.name or "producto")
+        filename = f"{code_slug}_{folder_tag}_foto{photo.position:02d}.{ext}"
+        disposition = f'attachment; filename="{filename}"' if download else f'inline; filename="{filename}"'
+
+        signed_url = self.storage.generate_presigned_get_url(
+            target_key,
+            expires_in_seconds=PRESIGNED_URL_TTL_SECONDS,
+            response_content_type=resolved_mime,
+            response_content_disposition=disposition,
+        )
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=PRESIGNED_URL_TTL_SECONDS)
+
+        return PhotoSignedUrlResponse(
+            photo_id=photo.id,
+            variant=resolved_variant,  # type: ignore[arg-type]
+            delivery="presigned" if signed_url else "proxy",
+            url=signed_url,
+            expires_in=PRESIGNED_URL_TTL_SECONDS,
+            expires_at=expires_at,
+            mime_type=resolved_mime,
         )
 
     def build_folder_zip(
@@ -521,7 +623,7 @@ class PhotoService:
         limit: int = 24,
         offset: int = 0,
     ) -> PhotoListResponse:
-        if only_trashed and not (ctx.membership.is_owner or ctx.membership.can_delete):
+        if only_trashed and not ctx.has_scope("catalog:delete"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="No tienes permisos de eliminación para ver la papelera.",
@@ -653,12 +755,10 @@ class PhotoService:
             if active_folders:
                 target_folder = active_folders[0]
             else:
-                next_num = self.folders.next_folder_number(ctx.tenant.id, product.id)
-                target_folder = self.folders.create(
+                target_folder = self.folders.create_with_next_number(
                     tenant_id=ctx.tenant.id,
                     product_id=product.id,
                     created_by_user_id=ctx.user.id,
-                    folder_number=next_num,
                     title="",
                     description="",
                     price=Decimal("0.00"),
@@ -753,6 +853,7 @@ class PhotoService:
         ctx: AuthContext,
         photo_id: str,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         photo = self.photos.get_by_id(ctx.tenant.id, photo_id, include_trashed=True)
         if photo is None:
@@ -760,8 +861,11 @@ class PhotoService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Foto no encontrada en este espacio.",
             )
-        storage_key = photo.storage_key
-        verify_key_belongs_to_tenant(storage_key, ctx.tenant.id)
+        keys_to_delete = [photo.storage_key]
+        verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
+        if photo.thumb_storage_key:
+            verify_key_belongs_to_tenant(photo.thumb_storage_key, ctx.tenant.id)
+            keys_to_delete.append(photo.thumb_storage_key)
         folder_ids = {photo.folder_id} if photo.folder_id else set()
         product_ids = {photo.product_id}
 
@@ -778,15 +882,22 @@ class PhotoService:
             ip_address=ip_address,
         )
         self.db.commit()
-        self.storage.delete_file(storage_key)
+        resolve_task_queue(background_tasks=background_tasks).enqueue(
+            run_delete_storage_keys_job,
+            tenant_id=ctx.tenant.id,
+            storage_keys=keys_to_delete,
+            delete_fn=self.storage.delete_file,
+        )
 
     def bulk_permanent_delete_photos(
         self,
         ctx: AuthContext,
         photo_ids: list[str],
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> BulkPhotosActionResponse:
         unique_ids = list(dict.fromkeys(photo_ids))
+        deleted_photos_count = 0
         storage_keys: list[str] = []
         folder_ids: set[str] = set()
         product_ids: set[str] = set()
@@ -797,12 +908,16 @@ class PhotoService:
                 continue
             verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
             storage_keys.append(photo.storage_key)
+            if photo.thumb_storage_key:
+                verify_key_belongs_to_tenant(photo.thumb_storage_key, ctx.tenant.id)
+                storage_keys.append(photo.thumb_storage_key)
+            deleted_photos_count += 1
             if photo.folder_id:
                 folder_ids.add(photo.folder_id)
             product_ids.add(photo.product_id)
             self.db.delete(photo)
 
-        if storage_keys:
+        if deleted_photos_count:
             self.db.flush()
             self._cleanup_empty_trashed_containers(ctx.tenant.id, folder_ids, product_ids)
             self.audit.log(
@@ -810,19 +925,24 @@ class PhotoService:
                 tenant_id=ctx.tenant.id,
                 user_id=ctx.user.id,
                 entity_type="photo",
-                details={"photos_count": len(storage_keys)},
+                details={"photos_count": deleted_photos_count},
                 ip_address=ip_address,
             )
             self.db.commit()
-            for key in set(storage_keys):
-                self.storage.delete_file(key)
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                run_delete_storage_keys_job,
+                tenant_id=ctx.tenant.id,
+                storage_keys=storage_keys,
+                delete_fn=self.storage.delete_file,
+            )
 
-        return BulkPhotosActionResponse(processed_count=len(storage_keys))
+        return BulkPhotosActionResponse(processed_count=deleted_photos_count)
 
     def empty_trash(
         self,
         ctx: AuthContext,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> BulkPhotosActionResponse:
         stmt = (
             select(Photo)
@@ -838,10 +958,14 @@ class PhotoService:
             )
         )
         trashed_photos = list(self.db.scalars(stmt).all())
+        deleted_photos_count = len(trashed_photos)
         storage_keys: list[str] = []
         for photo in trashed_photos:
             verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
             storage_keys.append(photo.storage_key)
+            if photo.thumb_storage_key:
+                verify_key_belongs_to_tenant(photo.thumb_storage_key, ctx.tenant.id)
+                storage_keys.append(photo.thumb_storage_key)
             self.db.delete(photo)
 
         self.db.flush()
@@ -872,17 +996,22 @@ class PhotoService:
             if self.photos.count_any_for_product(ctx.tenant.id, prod.id) == 0:
                 self.db.delete(prod)
 
-        if storage_keys or empty_folders or empty_products:
+        if deleted_photos_count or empty_folders or empty_products:
             self.audit.log(
                 action="PHOTO_PERMANENTLY_DELETED",
                 tenant_id=ctx.tenant.id,
                 user_id=ctx.user.id,
                 entity_type="photo",
-                details={"photos_count": len(storage_keys)},
+                details={"photos_count": deleted_photos_count},
                 ip_address=ip_address,
             )
             self.db.commit()
-            for key in set(storage_keys):
-                self.storage.delete_file(key)
+            if storage_keys:
+                resolve_task_queue(background_tasks=background_tasks).enqueue(
+                    run_delete_storage_keys_job,
+                    tenant_id=ctx.tenant.id,
+                    storage_keys=storage_keys,
+                    delete_fn=self.storage.delete_file,
+                )
 
-        return BulkPhotosActionResponse(processed_count=len(storage_keys))
+        return BulkPhotosActionResponse(processed_count=deleted_photos_count)

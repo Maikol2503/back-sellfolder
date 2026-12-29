@@ -9,10 +9,8 @@ from app.db.base import Base, TimestampMixin
 
 class TenantSettings(Base, TimestampMixin):
     """
-    Configuración aislada por tienda (1:1 con tenants).
-    Combina columnas tipadas para ajustes críticos (optimización de fotos)
-    con un campo JSON extensible (`extra_settings`) para futuras secciones
-    (IA, plantillas de Vinted, automatizaciones, etc.).
+    Configuración aislada por tienda (1:1 con tenants), 100% relacional (sin columnas JSON).
+    Cualquier grupo futuro de ajustes se modela en su propia tabla 1:1 dedicada.
     """
 
     __tablename__ = "tenant_settings"
@@ -54,13 +52,6 @@ class TenantSettings(Base, TimestampMixin):
 
     # --- Sección: Prompt personalizado de IA por tienda (NULL = usa DEFAULT_VINTED_AI_PROMPT) ---
     ai_custom_prompt: Mapped[Optional[str]] = mapped_column(
-        Text,
-        nullable=True,
-        default=None,
-    )
-
-    # --- Bolsillo JSON extensible para futuras configuraciones sin romper esquema ---
-    extra_settings: Mapped[Optional[str]] = mapped_column(
         Text,
         nullable=True,
         default=None,

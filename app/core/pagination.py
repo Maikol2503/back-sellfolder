@@ -1,0 +1,78 @@
+import base64
+from datetime import datetime, timezone
+from typing import Literal, Optional
+
+from fastapi import HTTPException, status
+from sqlalchemy import and_, or_
+
+
+def encode_keyset_cursor(ts: datetime, row_id: str) -> str:
+    """Codifica un cursor opaco URL-safe a partir de `(timestamp, id)` para keyset pagination."""
+    if ts.tzinfo is None:
+        normalized = ts.replace(tzinfo=timezone.utc)
+    else:
+        normalized = ts.astimezone(timezone.utc)
+    raw = f"{normalized.isoformat()}|{row_id}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_keyset_cursor(cursor: str) -> tuple[datetime, str]:
+    """Decodifica un cursor opaco o devuelve HTTP 400 si es inválido."""
+    try:
+        cleaned = cursor.strip()
+        padding = "=" * (-len(cleaned) % 4)
+        decoded = base64.urlsafe_b64decode(cleaned + padding).decode("utf-8")
+        ts_str, row_id = decoded.split("|", 1)
+        if not row_id:
+            raise ValueError("empty row_id")
+        parsed_ts = datetime.fromisoformat(ts_str)
+        if parsed_ts.tzinfo is None:
+            parsed_ts = parsed_ts.replace(tzinfo=timezone.utc)
+        return parsed_ts, row_id
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cursor de paginación inválido.",
+        ) from exc
+
+
+def keyset_predicate(
+    ts_col,
+    id_col,
+    cursor_ts: datetime,
+    cursor_id: str,
+    *,
+    direction: Literal["desc", "asc"] = "desc",
+    naive_ts: bool = False,
+):
+    """
+    Construye el predicado SQL index-friendly para paginación por cursor:
+    - direction='desc': `(ts < cursor_ts) OR (ts = cursor_ts AND id < cursor_id)`
+    - direction='asc':  `(ts > cursor_ts) OR (ts = cursor_ts AND id > cursor_id)`
+    """
+    cmp_ts = cursor_ts.replace(tzinfo=None) if naive_ts else cursor_ts
+    if direction == "asc":
+        return or_(
+            ts_col > cmp_ts,
+            and_(ts_col == cmp_ts, id_col > cursor_id),
+        )
+    return or_(
+        ts_col < cmp_ts,
+        and_(ts_col == cmp_ts, id_col < cursor_id),
+    )
+
+
+def compute_next_cursor(
+    rows: list,
+    limit: int,
+    *,
+    ts_getter,
+    id_getter,
+) -> tuple[list, bool, Optional[str]]:
+    """Recorta `rows` obtenidos con `limit + 1` y genera `(items, has_more, next_cursor)`."""
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    if not has_more or not page:
+        return page, False, None
+    last = page[-1]
+    return page, True, encode_keyset_cursor(ts_getter(last), id_getter(last))

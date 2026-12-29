@@ -1,12 +1,18 @@
 import secrets
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.permissions import (
+    ALL_PERMISSION_CODES,
+    legacy_flags_to_scopes,
+    scopes_to_legacy_flags,
+)
 from app.core.security import slugify_text
 from app.models.tenant import Tenant
 from app.models.tenant_member import TenantMember
+from app.repositories.rbac_repository import RbacRepository
 
 
 class TenantRepository:
@@ -54,6 +60,10 @@ class TenantRepository:
         )
         self.db.add(owner_member)
         self.db.flush()
+
+        rbac = RbacRepository(self.db)
+        rbac.seed_default_roles_for_tenant(tenant.id)
+        rbac.set_member_permissions(owner_member.id, ALL_PERMISSION_CODES)
         return tenant, owner_member
 
     def create_member(
@@ -66,7 +76,27 @@ class TenantRepository:
         can_create: bool = False,
         can_edit: bool = False,
         can_manage_team: bool = False,
+        scopes: Optional[Iterable[str]] = None,
     ) -> TenantMember:
+        if scopes is not None:
+            resolved_scopes = set(scopes)
+            flags = scopes_to_legacy_flags(resolved_scopes)
+            can_view = flags["can_view"]
+            can_take = flags["can_take"]
+            can_delete = flags["can_delete"]
+            can_create = flags["can_create"]
+            can_edit = flags["can_edit"]
+            can_manage_team = flags["can_manage_team"]
+        else:
+            resolved_scopes = legacy_flags_to_scopes(
+                can_view=can_view,
+                can_take=can_take,
+                can_delete=can_delete,
+                can_create=can_create,
+                can_edit=can_edit,
+                can_manage_team=can_manage_team,
+            )
+
         member = TenantMember(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -81,6 +111,10 @@ class TenantRepository:
         )
         self.db.add(member)
         self.db.flush()
+
+        rbac = RbacRepository(self.db)
+        rbac.seed_global_permissions()
+        rbac.set_member_permissions(member.id, resolved_scopes)
         return member
 
     def get_active_membership(self, tenant_id: str, user_id: str) -> Optional[TenantMember]:

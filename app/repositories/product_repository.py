@@ -1,10 +1,18 @@
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import exists, false, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.pagination import (
+    compute_next_cursor,
+    decode_keyset_cursor,
+    keyset_predicate,
+)
+
+from app.models.attribute import AttributeDefinition, ProductAttributeValue
 from app.models.folder import Folder
 from app.models.photo import Photo
 from app.models.product import Product
@@ -149,9 +157,11 @@ class ProductRepository:
         taken_by_user_id: Optional[str] = None,
         is_published: Optional[bool] = None,
         only_trashed: bool = False,
+        attr_filters: Optional[list[tuple[Optional[AttributeDefinition], str, Any]]] = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> tuple[list[ProductWithStats], int]:
+        cursor: Optional[str] = None,
+    ) -> tuple[list[ProductWithStats], int, bool, Optional[str]]:
         filters = [Product.tenant_id == tenant_id]
 
         if only_trashed:
@@ -207,6 +217,50 @@ class ProductRepository:
                 folder_conds.append(Folder.is_published.is_(is_published))
             filters.append(exists(select(1).where(*folder_conds)))
 
+        if attr_filters:
+            for defn, op_name, typed_value in attr_filters:
+                if defn is None or typed_value is None:
+                    filters.append(false())
+                    continue
+
+                pav_conds = [
+                    ProductAttributeValue.tenant_id == tenant_id,
+                    ProductAttributeValue.product_id == Product.id,
+                    ProductAttributeValue.attribute_id == defn.id,
+                ]
+                if defn.data_type == "select":
+                    pav_conds.append(ProductAttributeValue.option_id == typed_value)
+                elif defn.data_type == "number":
+                    col = ProductAttributeValue.value_number
+                    if op_name == "eq":
+                        pav_conds.append(col == typed_value)
+                    elif op_name == "gte":
+                        pav_conds.append(col >= typed_value)
+                    elif op_name == "lte":
+                        pav_conds.append(col <= typed_value)
+                    elif op_name == "gt":
+                        pav_conds.append(col > typed_value)
+                    elif op_name == "lt":
+                        pav_conds.append(col < typed_value)
+                elif defn.data_type == "boolean":
+                    pav_conds.append(ProductAttributeValue.value_bool.is_(bool(typed_value)))
+                elif defn.data_type == "date":
+                    col_d = ProductAttributeValue.value_date
+                    if op_name == "eq":
+                        pav_conds.append(col_d == typed_value)
+                    elif op_name == "gte":
+                        pav_conds.append(col_d >= typed_value)
+                    elif op_name == "lte":
+                        pav_conds.append(col_d <= typed_value)
+                    elif op_name == "gt":
+                        pav_conds.append(col_d > typed_value)
+                    elif op_name == "lt":
+                        pav_conds.append(col_d < typed_value)
+                else:  # 'text'
+                    pav_conds.append(ProductAttributeValue.value_text == str(typed_value))
+
+                filters.append(exists(select(1).where(*pav_conds)))
+
         count_stmt = select(func.count()).select_from(Product).where(*filters)
         total = int(self.db.scalar(count_stmt) or 0)
 
@@ -260,6 +314,21 @@ class ProductRepository:
             .scalar_subquery()
         )
 
+        page_filters = list(filters)
+        if cursor:
+            cursor_ts, cursor_id = decode_keyset_cursor(cursor)
+            dialect = self.db.get_bind().dialect.name if self.db.get_bind() is not None else ""
+            page_filters.append(
+                keyset_predicate(
+                    Product.created_at,
+                    Product.id,
+                    cursor_ts,
+                    cursor_id,
+                    direction="desc",
+                    naive_ts=(dialect == "sqlite"),
+                )
+            )
+
         items_stmt = (
             select(
                 Product,
@@ -268,13 +337,20 @@ class ProductRepository:
                 loose_photos_sq.label("loose_photos_count"),
                 cover_photo_sq.label("cover_photo_id"),
             )
-            .where(*filters)
-            .order_by(Product.created_at.desc())
-            .limit(limit)
-            .offset(offset)
+            .where(*page_filters)
+            .order_by(Product.created_at.desc(), Product.id.desc())
+            .limit(limit + 1)
         )
+        if not cursor and offset > 0:
+            items_stmt = items_stmt.offset(offset)
 
-        rows = self.db.execute(items_stmt).all()
+        raw_rows = list(self.db.execute(items_stmt).all())
+        rows, has_more, next_cursor = compute_next_cursor(
+            raw_rows,
+            limit,
+            ts_getter=lambda r: r[0].created_at,
+            id_getter=lambda r: r[0].id,
+        )
         product_ids = [row[0].id for row in rows]
         taken_names_by_product: dict[str, list[str]] = {}
         if product_ids:
@@ -308,4 +384,4 @@ class ProductRepository:
             )
             for row in rows
         ]
-        return items, total
+        return items, total, has_more, next_cursor

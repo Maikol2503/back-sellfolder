@@ -1,9 +1,14 @@
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import AuthContext, require_owner, require_permission
+from app.api.deps import (
+    AuthContext,
+    require_any_permission,
+    require_owner,
+    require_permission,
+)
 from app.core.rate_limit import get_client_ip
 from app.db.session import get_db
 from app.schemas.catalog import (
@@ -12,6 +17,7 @@ from app.schemas.catalog import (
     MovePhotosRequest,
     PhotoListResponse,
     PhotoRead,
+    PhotoSignedUrlResponse,
 )
 from app.services.photo_service import PhotoService
 
@@ -54,15 +60,38 @@ def list_photos(
     )
 
 
+@router.get("/{photo_id}/url", response_model=PhotoSignedUrlResponse)
+def get_photo_signed_url(
+    photo_id: str,
+    response: Response,
+    variant: Literal["thumb", "full"] = Query(
+        default="thumb",
+        description="Variante 'thumb' (WebP ligera) o 'full' (resolución completa)",
+    ),
+    download: bool = Query(default=False),
+    ctx: AuthContext = Depends(require_any_permission("catalog:view", "fulfillment:view")),
+    db: Session = Depends(get_db),
+) -> PhotoSignedUrlResponse:
+    """Devuelve una Presigned URL de corta vida (TTL 6 min) de Cloudflare R2 para la foto privada."""
+    response.headers["Cache-Control"] = "private, no-store"
+    return PhotoService(db).get_photo_signed_url(
+        ctx=ctx,
+        photo_id=photo_id,
+        variant=variant,
+        download=download,
+    )
+
+
 @router.get("/{photo_id}/file")
 def get_photo_file(
     photo_id: str,
     download: bool = Query(default=False, description="true para forzar descarga, false para visualizar"),
-    ctx: AuthContext = Depends(require_permission("can_view")),
+    variant: Literal["full", "thumb"] = Query(default="full", description="Variante 'full' o miniatura WebP 'thumb'"),
+    ctx: AuthContext = Depends(require_any_permission("catalog:view", "fulfillment:view")),
     db: Session = Depends(get_db),
 ) -> Response:
     """Sirve la foto solo a miembros autenticados de la tienda propietaria (nunca URLs públicas)."""
-    payload = PhotoService(db).get_photo_file(ctx, photo_id)
+    payload = PhotoService(db).get_photo_file(ctx, photo_id, variant=variant)
     disposition_type = "attachment" if download else "inline"
     return Response(
         content=payload.content,
@@ -124,6 +153,7 @@ def bulk_restore_photos(
 def bulk_permanent_delete_photos(
     payload: BulkPhotosActionRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_owner),
     db: Session = Depends(get_db),
 ) -> BulkPhotosActionResponse:
@@ -132,12 +162,14 @@ def bulk_permanent_delete_photos(
         ctx=ctx,
         photo_ids=payload.photo_ids,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
 
 
 @router.delete("/trash/empty", response_model=BulkPhotosActionResponse)
 def empty_photo_trash(
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_owner),
     db: Session = Depends(get_db),
 ) -> BulkPhotosActionResponse:
@@ -145,6 +177,7 @@ def empty_photo_trash(
     return PhotoService(db).empty_trash(
         ctx=ctx,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
 
 
@@ -152,6 +185,7 @@ def empty_photo_trash(
 def permanent_delete_photo(
     photo_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_owner),
     db: Session = Depends(get_db),
 ) -> Response:
@@ -160,5 +194,6 @@ def permanent_delete_photo(
         ctx=ctx,
         photo_id=photo_id,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

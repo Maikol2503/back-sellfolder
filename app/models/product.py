@@ -2,7 +2,7 @@ from decimal import Decimal
 from typing import Optional
 import uuid
 
-from sqlalchemy import ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, SoftDeleteMixin, TimestampMixin
@@ -12,8 +12,18 @@ class Product(Base, TimestampMixin, SoftDeleteMixin):
     """Producto (ej. 'Chaqueta azul talla M', código '1234') aislado por espacio de trabajo."""
 
     __tablename__ = "products"
+    # UNIQUE(tenant_id, code) reserva el SKU también mientras el producto está en papelera
+    # (deleted_at IS NOT NULL) para garantizar restauraciones sin colisiones; el SKU se libera
+    # al eliminar definitivamente el producto o vaciar la papelera. Múltiples code=NULL son válidos.
     __table_args__ = (
         UniqueConstraint("tenant_id", "code", name="uq_products_tenant_code"),
+        Index(
+            "ix_products_tenant_deleted_status_created",
+            "tenant_id",
+            "deleted_at",
+            "status",
+            text("created_at DESC"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(
@@ -79,4 +89,9 @@ class Product(Base, TimestampMixin, SoftDeleteMixin):
         "Photo",
         cascade="all, delete-orphan",
         overlaps="photos,folder",
+    )
+    attribute_values = relationship(
+        "ProductAttributeValue",
+        back_populates="product",
+        cascade="all, delete-orphan",
     )

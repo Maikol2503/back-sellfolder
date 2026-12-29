@@ -46,3 +46,17 @@ def test_r2_storage_backend_client_init_and_prefix_guard() -> None:
         r2.save_bytes("suelto_en_raiz.jpg", b"abc", "image/jpeg")
     with pytest.raises(ValueError):
         r2.save_bytes("tenants/t1/../../escape.jpg", b"abc", "image/jpeg")
+
+    # Presigned URL de corta vida (SigV4) solo permitida bajo tenants/<tenant_id>/...
+    signed_url = r2.generate_presigned_get_url(
+        "tenants/t1/products/p1/folders/f1/thumbs/abc.webp",
+        expires_in_seconds=360,
+        response_content_type="image/webp",
+    )
+    assert signed_url is not None
+    assert "X-Amz-Signature=" in signed_url
+    assert "X-Amz-Expires=360" in signed_url
+    assert "tenants/t1/products/p1/folders/f1/thumbs/abc.webp" in signed_url
+
+    with pytest.raises(ValueError):
+        r2.generate_presigned_get_url("publico/sin_tenant.webp")

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -18,7 +18,6 @@ class TenantSettingsRead(BaseModel):
     ai_prompt: str
     default_ai_prompt: str
     is_default_ai_prompt: bool
-    extra_settings: dict[str, Any] = Field(default_factory=dict)
     updated_at: datetime
 
 
@@ -30,7 +29,6 @@ class UpdateTenantSettingsRequest(BaseModel):
     image_output_format: Optional[ImageOutputFormat] = None
     ai_custom_prompt: Optional[str] = Field(default=None, max_length=25000)
     reset_ai_prompt_to_default: Optional[bool] = None
-    extra_settings: Optional[dict[str, Any]] = None
 
     @field_validator("image_max_dimension_px")
     @classmethod

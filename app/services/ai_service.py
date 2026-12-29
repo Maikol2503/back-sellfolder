@@ -14,11 +14,14 @@ from sqlalchemy.orm import Session
 from app.api.deps import AuthContext
 from app.core.ai_defaults import DEFAULT_VINTED_AI_PROMPT
 from app.core.config import settings
+from app.repositories.ai_prompt_template_repository import AiPromptTemplateRepository
+from app.repositories.attribute_repository import AttributeRepository
 from app.repositories.folder_repository import FolderRepository
 from app.repositories.product_repository import ProductRepository
 from app.repositories.tenant_settings_repository import TenantSettingsRepository
 from app.schemas.catalog import AIGenerateFolderResponse
 from app.services import storage_service
+from app.services.attribute_service import to_product_attribute_value_read
 from app.services.storage_service import (
     StorageBackend,
     verify_key_belongs_to_tenant,
@@ -334,8 +337,27 @@ class AIService:
         self.products = ProductRepository(db)
         self.folders = FolderRepository(db)
         self.tenant_settings = TenantSettingsRepository(db)
+        self.ai_templates = AiPromptTemplateRepository(db)
+        self.attributes = AttributeRepository(db)
 
-    def _get_store_prompt(self, tenant_id: str) -> str:
+    def _get_store_prompt(
+        self,
+        tenant_id: str,
+        template_id: Optional[str] = None,
+    ) -> str:
+        if template_id and template_id.strip():
+            tpl = self.ai_templates.get_by_id(tenant_id, template_id.strip())
+            if tpl is None or not tpl.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Plantilla de IA no encontrada o inactiva en este espacio.",
+                )
+            return tpl.prompt_text
+
+        default_tpl = self.ai_templates.get_default_active(tenant_id)
+        if default_tpl is not None and (default_tpl.prompt_text or "").strip():
+            return default_tpl.prompt_text.strip()
+
         cfg = self.tenant_settings.get_by_tenant_id(tenant_id)
         custom = (cfg.ai_custom_prompt or "").strip() if cfg is not None else ""
         return custom if custom else DEFAULT_VINTED_AI_PROMPT
@@ -463,6 +485,7 @@ class AIService:
         ctx: AuthContext,
         folder_id: str,
         extra_instructions: Optional[str] = None,
+        template_id: Optional[str] = None,
     ) -> AIGenerateFolderResponse:
         folder = self.folders.get_by_id(ctx.tenant.id, folder_id, include_trashed=False)
         if folder is None:
@@ -526,6 +549,7 @@ class AIService:
             folder_id=folder.id,
             folder_number=folder.folder_number,
             extra_instructions=extra_instructions,
+            template_id=template_id,
         )
 
     def generate_preview_from_uploads(
@@ -537,6 +561,7 @@ class AIService:
         product_id: Optional[str] = None,
         folder_id: Optional[str] = None,
         extra_instructions: Optional[str] = None,
+        template_id: Optional[str] = None,
     ) -> AIGenerateFolderResponse:
         """Genera título y descripción desde fotos recién seleccionadas antes de guardarlas."""
         loaded = list(raw_loaded_photos[:MAX_AI_PHOTOS_PER_REQUEST])
@@ -578,6 +603,7 @@ class AIService:
             folder_id=folder_id,
             folder_number=folder_number,
             extra_instructions=extra_instructions,
+            template_id=template_id,
         )
 
     def _generate_from_loaded_photos(
@@ -590,6 +616,7 @@ class AIService:
         folder_id: Optional[str] = None,
         folder_number: int = 1,
         extra_instructions: Optional[str] = None,
+        template_id: Optional[str] = None,
     ) -> AIGenerateFolderResponse:
         visual_payloads, used_collage = build_ai_visual_payloads(raw_loaded_photos)
         parts: list[dict[str, Any]] = [
@@ -608,6 +635,16 @@ class AIService:
         if size_hint and size_hint.strip():
             hints.append(f"Talla anotada: {size_hint.strip()}")
 
+        dynamic_attr_hints: list[str] = []
+        if product_id and not product_id.startswith("draft-"):
+            attr_rows = self.attributes.list_product_values(ctx.tenant.id, product_id)
+            for attr_row in attr_rows:
+                attr_read = to_product_attribute_value_read(attr_row)
+                if attr_read.display_value:
+                    dynamic_attr_hints.append(
+                        f"{attr_read.attribute_label}: {attr_read.display_value}"
+                    )
+
         if used_collage:
             user_prompt = (
                 f"Las {len(raw_loaded_photos)} fotos de ESTE MISMO producto individual se han unido "
@@ -625,6 +662,12 @@ class AIService:
 
         if hints:
             user_prompt += "\nDatos ya anotados en la ficha (úsalos si coinciden con las fotos): " + " · ".join(hints)
+
+        if dynamic_attr_hints:
+            user_prompt += (
+                "\nAtributos técnicos/específicos del producto (úsalos fielmente sin inventar datos): "
+                + " · ".join(dynamic_attr_hints)
+            )
 
         cleaned_extra = (extra_instructions or "").strip()
         if cleaned_extra:
@@ -677,7 +720,7 @@ class AIService:
 
         parts.append({"text": user_prompt})
 
-        store_prompt = self._get_store_prompt(ctx.tenant.id)
+        store_prompt = self._get_store_prompt(ctx.tenant.id, template_id=template_id)
         raw_output = self._call_gemini_once(system_prompt=store_prompt, parts=parts)
         title, description, detected_brand, detected_size = parse_ai_listing_output(raw_output)
 

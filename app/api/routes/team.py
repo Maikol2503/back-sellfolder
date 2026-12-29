@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, require_permission
@@ -16,12 +16,22 @@ from app.schemas.team import (
     InvitationRead,
     TeamMemberListResponse,
     TeamMemberRead,
+    TeamRbacMetaResponse,
     UpdateInvitationPermissionsRequest,
     UpdateMemberPermissionsRequest,
 )
 from app.services.team_service import TeamService
 
 router = APIRouter(prefix="/team", tags=["team"])
+
+
+@router.get("/rbac", response_model=TeamRbacMetaResponse)
+def get_team_rbac_metadata(
+    ctx: AuthContext = Depends(require_permission("team:manage")),
+    db: Session = Depends(get_db),
+) -> TeamRbacMetaResponse:
+    """Devuelve el catálogo de permisos granulares y las plantillas de rol del espacio."""
+    return TeamService(db).get_rbac_meta(ctx=ctx)
 
 
 @router.post(
@@ -32,6 +42,7 @@ router = APIRouter(prefix="/team", tags=["team"])
 def create_invitation(
     payload: CreateInvitationRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_permission("can_manage_team")),
     db: Session = Depends(get_db),
 ) -> InvitationCreatedResponse:
@@ -40,6 +51,7 @@ def create_invitation(
         ctx=ctx,
         payload=payload,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
 
 
@@ -50,6 +62,7 @@ def create_invitation(
 def resend_invitation_email(
     invitation_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_permission("can_manage_team")),
     db: Session = Depends(get_db),
 ) -> InvitationCreatedResponse:
@@ -58,6 +71,7 @@ def resend_invitation_email(
         ctx=ctx,
         invitation_id=invitation_id,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
 
 

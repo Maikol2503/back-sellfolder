@@ -1,11 +1,20 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import HTTPException, status
+from fastapi import BackgroundTasks, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import AuthContext
+from app.api.deps import AuthContext, resolve_member_scopes
 from app.core.config import settings
+from app.core.events import resolve_task_queue
+from app.core.permissions import (
+    ALL_PERMISSION_CODE_SET,
+    LEGACY_FLAG_TO_PERMISSION_CODE,
+    MODULE_VIEW_REQUIREMENTS,
+    legacy_flags_to_scopes,
+    ordered_scopes,
+    scopes_to_legacy_flags,
+)
 from app.core.security import (
     DUMMY_PASSWORD_HASH,
     ensure_utc,
@@ -18,10 +27,11 @@ from app.models.tenant_invitation import TenantInvitation
 from app.models.tenant_member import TenantMember
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.invitation_repository import InvitationRepository
+from app.repositories.rbac_repository import RbacRepository
 from app.repositories.refresh_token_repository import RefreshTokenRepository
 from app.repositories.tenant_repository import TenantRepository
 from app.repositories.user_repository import UserRepository
-from app.schemas.auth import AuthResponse
+from app.schemas.auth import AuthResponse, UserRead
 from app.schemas.team import (
     AcceptInvitationLoginRequest,
     AcceptInvitationRegisterRequest,
@@ -32,8 +42,11 @@ from app.schemas.team import (
     InvitationPreviewResponse,
     InvitationRead,
     InvitationStatus,
+    PermissionCatalogItemRead,
     TeamMemberListResponse,
     TeamMemberRead,
+    TeamRbacMetaResponse,
+    TenantRoleRead,
     UpdateInvitationPermissionsRequest,
     UpdateMemberPermissionsRequest,
 )
@@ -51,9 +64,75 @@ class TeamService:
         self.users = UserRepository(db)
         self.tenants = TenantRepository(db)
         self.invitations = InvitationRepository(db)
+        self.rbac = RbacRepository(db)
         self.refresh_tokens = RefreshTokenRepository(db)
         self.audit = AuditRepository(db)
         self.auth_service = AuthService(db)
+
+    def get_rbac_meta(self, ctx: AuthContext) -> TeamRbacMetaResponse:
+        self.rbac.seed_default_roles_for_tenant(ctx.tenant.id)
+        self.db.commit()
+
+        perms = self.rbac.list_permissions()
+        roles = self.rbac.list_roles_for_tenant(ctx.tenant.id)
+        return TeamRbacMetaResponse(
+            permissions=[PermissionCatalogItemRead.model_validate(p) for p in perms],
+            roles=[
+                TenantRoleRead(
+                    id=r.id,
+                    code=r.code,
+                    name=r.name,
+                    description=r.description,
+                    is_system=r.is_system,
+                    scopes=ordered_scopes(
+                        rp.permission.code for rp in r.role_permissions if rp.permission is not None
+                    ),
+                )
+                for r in roles
+            ],
+        )
+
+    def _get_invitation_scopes(self, inv: TenantInvitation) -> set[str]:
+        bridge = self.rbac.get_invitation_permission_codes(inv.id)
+        if bridge:
+            return bridge
+        return legacy_flags_to_scopes(
+            can_view=inv.can_view,
+            can_take=inv.can_take,
+            can_delete=inv.can_delete,
+            can_create=inv.can_create,
+            can_edit=inv.can_edit,
+            can_manage_team=inv.can_manage_team,
+        )
+
+    def _to_member_read(self, member: TenantMember) -> TeamMemberRead:
+        scopes = ordered_scopes(resolve_member_scopes(self.db, member))
+        flags = (
+            {
+                "can_view": True,
+                "can_take": True,
+                "can_delete": True,
+                "can_create": True,
+                "can_edit": True,
+                "can_manage_team": True,
+            }
+            if member.is_owner
+            else scopes_to_legacy_flags(scopes)
+        )
+        return TeamMemberRead(
+            id=member.id,
+            user=UserRead.model_validate(member.user),
+            is_owner=member.is_owner,
+            is_active=member.is_active,
+            can_view=flags["can_view"],
+            can_take=flags["can_take"],
+            can_delete=flags["can_delete"],
+            can_create=flags["can_create"],
+            can_edit=flags["can_edit"],
+            can_manage_team=flags["can_manage_team"],
+            scopes=scopes,
+            created_at=member.created_at,
+        )
 
     @staticmethod
     def _compute_invitation_status(inv: TenantInvitation, now: datetime) -> InvitationStatus:
@@ -67,16 +146,19 @@ class TeamService:
 
     def _to_invitation_read(self, inv: TenantInvitation, now: Optional[datetime] = None) -> InvitationRead:
         ref_now = now or datetime.now(timezone.utc)
+        scopes = ordered_scopes(self._get_invitation_scopes(inv))
+        flags = scopes_to_legacy_flags(scopes)
         return InvitationRead(
             id=inv.id,
             label=inv.label,
             invited_email=inv.invited_email,
-            can_view=inv.can_view,
-            can_take=inv.can_take,
-            can_delete=inv.can_delete,
-            can_create=inv.can_create,
-            can_edit=inv.can_edit,
-            can_manage_team=inv.can_manage_team,
+            can_view=flags["can_view"],
+            can_take=flags["can_take"],
+            can_delete=flags["can_delete"],
+            can_create=flags["can_create"],
+            can_edit=flags["can_edit"],
+            can_manage_team=flags["can_manage_team"],
+            scopes=scopes,
             max_uses=inv.max_uses,
             uses_count=inv.uses_count,
             expires_at=inv.expires_at,
@@ -87,53 +169,78 @@ class TeamService:
         )
 
     @staticmethod
-    def _validate_permission_consistency(
-        can_view: bool,
-        can_take: bool,
-        can_delete: bool,
-        can_create: bool,
-        can_edit: bool,
-        can_manage_team: bool,
-    ) -> None:
-        if not can_view and any([can_take, can_delete, can_create, can_edit, can_manage_team]):
+    def _normalize_requested_scopes(raw_scopes: list[str]) -> set[str]:
+        cleaned = {s.strip() for s in raw_scopes if s and s.strip()}
+        unknown = sorted(cleaned - ALL_PERMISSION_CODE_SET)
+        if unknown:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No puedes activar permisos de acción si 'can_view' está desactivado.",
+                detail=f"Permisos desconocidos: {', '.join(unknown)}.",
             )
+        return cleaned
 
     @staticmethod
-    def _enforce_grantable_permissions(
-        actor: TenantMember,
-        can_view: bool,
-        can_take: bool,
-        can_delete: bool,
-        can_create: bool,
-        can_edit: bool,
-        can_manage_team: bool,
+    def _validate_scopes_consistency(scopes: set[str]) -> None:
+        for action_scope, required_view in MODULE_VIEW_REQUIREMENTS.items():
+            if action_scope in scopes and required_view not in scopes:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"No puedes activar '{action_scope}' sin tener activo '{required_view}'."
+                    ),
+                )
+
+    @staticmethod
+    def _enforce_grantable_scopes(
+        ctx: AuthContext,
+        newly_granted_scopes: set[str],
     ) -> None:
-        """Evita escalada de privilegios: nadie puede otorgar permisos que él mismo no posee."""
-        if actor.is_owner:
+        """Evita escalada de privilegios: nadie puede otorgar scopes que él mismo no posee."""
+        if ctx.membership.is_owner:
             return
 
-        if can_manage_team:
+        if "team:manage" in newly_granted_scopes:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Solo el propietario del espacio puede otorgar el permiso de gestionar invitados.",
             )
 
-        requested_checks = {
+        for scope in sorted(newly_granted_scopes):
+            if not ctx.has_scope(scope):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"No puedes otorgar el permiso '{scope}' porque tú no lo tienes.",
+                )
+
+    @staticmethod
+    def _apply_legacy_flags_to_scopes(
+        current_scopes: set[str],
+        *,
+        can_view: Optional[bool] = None,
+        can_take: Optional[bool] = None,
+        can_delete: Optional[bool] = None,
+        can_create: Optional[bool] = None,
+        can_edit: Optional[bool] = None,
+        can_manage_team: Optional[bool] = None,
+    ) -> set[str]:
+        updated = set(current_scopes)
+        updates = {
             "can_view": can_view,
             "can_take": can_take,
             "can_delete": can_delete,
             "can_create": can_create,
             "can_edit": can_edit,
+            "can_manage_team": can_manage_team,
         }
-        for perm_name, requested_val in requested_checks.items():
-            if requested_val and not bool(getattr(actor, perm_name, False)):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"No puedes otorgar el permiso '{perm_name}' porque tú no lo tienes.",
-                )
+        for flag_name, val in updates.items():
+            if val is None:
+                continue
+            code = LEGACY_FLAG_TO_PERMISSION_CODE[flag_name]
+            if val:
+                updated.add(code)
+            else:
+                updated.discard(code)
+        return updated
 
     def _get_valid_invitation(self, raw_token: str) -> TenantInvitation:
         now = datetime.now(timezone.utc)
@@ -170,24 +277,23 @@ class TeamService:
         ctx: AuthContext,
         payload: CreateInvitationRequest,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> InvitationCreatedResponse:
-        self._validate_permission_consistency(
-            can_view=payload.can_view,
-            can_take=payload.can_take,
-            can_delete=payload.can_delete,
-            can_create=payload.can_create,
-            can_edit=payload.can_edit,
-            can_manage_team=payload.can_manage_team,
-        )
-        self._enforce_grantable_permissions(
-            actor=ctx.membership,
-            can_view=payload.can_view,
-            can_take=payload.can_take,
-            can_delete=payload.can_delete,
-            can_create=payload.can_create,
-            can_edit=payload.can_edit,
-            can_manage_team=payload.can_manage_team,
-        )
+        if payload.scopes is not None:
+            target_scopes = self._normalize_requested_scopes(payload.scopes)
+        else:
+            target_scopes = legacy_flags_to_scopes(
+                can_view=payload.can_view,
+                can_take=payload.can_take,
+                can_delete=payload.can_delete,
+                can_create=payload.can_create,
+                can_edit=payload.can_edit,
+                can_manage_team=payload.can_manage_team,
+            )
+
+        self._validate_scopes_consistency(target_scopes)
+        self._enforce_grantable_scopes(ctx=ctx, newly_granted_scopes=target_scopes)
+        synced_flags = scopes_to_legacy_flags(target_scopes)
 
         normalized_invited_email = payload.invited_email.strip().lower()
         cleaned_label = (payload.label or "").strip() or None
@@ -227,12 +333,14 @@ class TeamService:
             previous_inv.expires_at = expires_at
             previous_inv.max_uses = (previous_inv.uses_count + 1) if effective_max_uses == 1 else effective_max_uses
             previous_inv.revoked_at = None
-            previous_inv.can_view = payload.can_view
-            previous_inv.can_take = payload.can_take
-            previous_inv.can_delete = payload.can_delete
-            previous_inv.can_create = payload.can_create
-            previous_inv.can_edit = payload.can_edit
-            previous_inv.can_manage_team = payload.can_manage_team
+            previous_inv.can_view = synced_flags["can_view"]
+            previous_inv.can_take = synced_flags["can_take"]
+            previous_inv.can_delete = synced_flags["can_delete"]
+            previous_inv.can_create = synced_flags["can_create"]
+            previous_inv.can_edit = synced_flags["can_edit"]
+            previous_inv.can_manage_team = synced_flags["can_manage_team"]
+            self.rbac.seed_global_permissions()
+            self.rbac.set_invitation_permissions(previous_inv.id, target_scopes)
             invitation = previous_inv
         else:
             invitation = self.invitations.create(
@@ -243,12 +351,7 @@ class TeamService:
                 label=cleaned_label,
                 invited_email=normalized_invited_email,
                 max_uses=effective_max_uses,
-                can_view=payload.can_view,
-                can_take=payload.can_take,
-                can_delete=payload.can_delete,
-                can_create=payload.can_create,
-                can_edit=payload.can_edit,
-                can_manage_team=payload.can_manage_team,
+                scopes=target_scopes,
             )
 
         already_has_account = False
@@ -262,21 +365,18 @@ class TeamService:
                 self.tenants.create_member(
                     tenant_id=ctx.tenant.id,
                     user_id=existing_user.id,
-                    can_view=payload.can_view,
-                    can_take=payload.can_take,
-                    can_delete=payload.can_delete,
-                    can_create=payload.can_create,
-                    can_edit=payload.can_edit,
-                    can_manage_team=payload.can_manage_team,
+                    scopes=target_scopes,
                 )
             else:
                 existing_member.is_active = True
-                existing_member.can_view = payload.can_view
-                existing_member.can_take = payload.can_take
-                existing_member.can_delete = payload.can_delete
-                existing_member.can_create = payload.can_create
-                existing_member.can_edit = payload.can_edit
-                existing_member.can_manage_team = payload.can_manage_team
+                existing_member.can_view = synced_flags["can_view"]
+                existing_member.can_take = synced_flags["can_take"]
+                existing_member.can_delete = synced_flags["can_delete"]
+                existing_member.can_create = synced_flags["can_create"]
+                existing_member.can_edit = synced_flags["can_edit"]
+                existing_member.can_manage_team = synced_flags["can_manage_team"]
+                self.rbac.seed_global_permissions()
+                self.rbac.set_member_permissions(existing_member.id, target_scopes)
 
             invitation.uses_count += 1
             invitation.accepted_by_user_id = existing_user.id
@@ -285,15 +385,23 @@ class TeamService:
         invite_url = f"{settings.FRONTEND_URL.rstrip('/')}/invite/{raw_token}"
         login_url = f"{settings.FRONTEND_URL.rstrip('/')}/login"
         action_url = login_url if already_has_account else invite_url
+        guest_name = invitation.label or (existing_user.full_name if existing_user else None)
 
-        delivery = send_guest_invitation_email(
-            to_email=normalized_invited_email,
-            guest_name=invitation.label or (existing_user.full_name if existing_user else None),
-            inviter_name=ctx.user.full_name,
-            workspace_name=ctx.tenant.name,
-            action_url=action_url,
-            already_has_account=already_has_account,
-        )
+        email_configured = settings.resend_configured or settings.smtp_configured
+        if background_tasks is not None and email_configured:
+            email_sent = True
+            email_note: Optional[str] = None
+        else:
+            delivery = send_guest_invitation_email(
+                to_email=normalized_invited_email,
+                guest_name=guest_name,
+                inviter_name=ctx.user.full_name,
+                workspace_name=ctx.tenant.name,
+                action_url=action_url,
+                already_has_account=already_has_account,
+            )
+            email_sent = delivery.sent
+            email_note = delivery.note
 
         self.audit.log(
             action="INVITATION_CREATED",
@@ -304,19 +412,30 @@ class TeamService:
             details={
                 "label": invitation.label,
                 "invited_email": invitation.invited_email,
-                "email_sent": delivery.sent,
+                "email_sent": email_sent,
                 "already_has_account": already_has_account,
             },
             ip_address=ip_address,
         )
         self.db.commit()
 
+        if background_tasks is not None and email_configured:
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                send_guest_invitation_email,
+                to_email=normalized_invited_email,
+                guest_name=guest_name,
+                inviter_name=ctx.user.full_name,
+                workspace_name=ctx.tenant.name,
+                action_url=action_url,
+                already_has_account=already_has_account,
+            )
+
         return InvitationCreatedResponse(
             invitation=self._to_invitation_read(invitation, now),
             invite_token=raw_token,
             invite_url=invite_url,
-            email_sent=delivery.sent,
-            email_delivery_note=delivery.note,
+            email_sent=email_sent,
+            email_delivery_note=email_note,
         )
 
     def resend_invitation_email(
@@ -324,6 +443,7 @@ class TeamService:
         ctx: AuthContext,
         invitation_id: str,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> InvitationCreatedResponse:
         now = datetime.now(timezone.utc)
         invitation = self.invitations.get_by_id_in_tenant(ctx.tenant.id, invitation_id)
@@ -339,14 +459,9 @@ class TeamService:
                 detail="Esta invitación antigua no tiene un correo asociado.",
             )
 
-        self._enforce_grantable_permissions(
-            actor=ctx.membership,
-            can_view=invitation.can_view,
-            can_take=invitation.can_take,
-            can_delete=invitation.can_delete,
-            can_create=invitation.can_create,
-            can_edit=invitation.can_edit,
-            can_manage_team=invitation.can_manage_team,
+        self._enforce_grantable_scopes(
+            ctx=ctx,
+            newly_granted_scopes=self._get_invitation_scopes(invitation),
         )
 
         raw_token, token_hash = generate_opaque_token()
@@ -369,14 +484,23 @@ class TeamService:
 
         invite_url = f"{settings.FRONTEND_URL.rstrip('/')}/invite/{raw_token}"
         login_url = f"{settings.FRONTEND_URL.rstrip('/')}/login"
-        delivery = send_guest_invitation_email(
-            to_email=invitation.invited_email,
-            guest_name=invitation.label,
-            inviter_name=ctx.user.full_name,
-            workspace_name=ctx.tenant.name,
-            action_url=login_url if already_member else invite_url,
-            already_has_account=already_member,
-        )
+        action_url = login_url if already_member else invite_url
+
+        email_configured = settings.resend_configured or settings.smtp_configured
+        if background_tasks is not None and email_configured:
+            email_sent = True
+            email_note: Optional[str] = None
+        else:
+            delivery = send_guest_invitation_email(
+                to_email=invitation.invited_email,
+                guest_name=invitation.label,
+                inviter_name=ctx.user.full_name,
+                workspace_name=ctx.tenant.name,
+                action_url=action_url,
+                already_has_account=already_member,
+            )
+            email_sent = delivery.sent
+            email_note = delivery.note
 
         self.audit.log(
             action="INVITATION_RESENT",
@@ -386,18 +510,29 @@ class TeamService:
             entity_id=invitation.id,
             details={
                 "invited_email": invitation.invited_email,
-                "email_sent": delivery.sent,
+                "email_sent": email_sent,
             },
             ip_address=ip_address,
         )
         self.db.commit()
 
+        if background_tasks is not None and email_configured:
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                send_guest_invitation_email,
+                to_email=invitation.invited_email,
+                guest_name=invitation.label,
+                inviter_name=ctx.user.full_name,
+                workspace_name=ctx.tenant.name,
+                action_url=action_url,
+                already_has_account=already_member,
+            )
+
         return InvitationCreatedResponse(
             invitation=self._to_invitation_read(invitation, now),
             invite_token=raw_token,
             invite_url=invite_url,
-            email_sent=delivery.sent,
-            email_delivery_note=delivery.note,
+            email_sent=email_sent,
+            email_delivery_note=email_note,
         )
 
     def list_invitations(
@@ -458,14 +593,9 @@ class TeamService:
                 detail="Invitación no encontrada en este espacio.",
             )
 
-        self._enforce_grantable_permissions(
-            actor=ctx.membership,
-            can_view=invitation.can_view,
-            can_take=invitation.can_take,
-            can_delete=invitation.can_delete,
-            can_create=invitation.can_create,
-            can_edit=invitation.can_edit,
-            can_manage_team=invitation.can_manage_team,
+        self._enforce_grantable_scopes(
+            ctx=ctx,
+            newly_granted_scopes=self._get_invitation_scopes(invitation),
         )
 
         invitation.revoked_at = None
@@ -541,56 +671,45 @@ class TeamService:
                 detail="Solo se pueden editar los permisos de invitaciones que siguen pendientes.",
             )
 
-        if not ctx.membership.is_owner and invitation.can_manage_team:
+        current_scopes = self._get_invitation_scopes(invitation)
+        if not ctx.membership.is_owner and "team:manage" in current_scopes:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Solo el propietario puede modificar una invitación con gestión de invitados.",
             )
 
-        new_can_view = payload.can_view if payload.can_view is not None else invitation.can_view
-        new_can_take = payload.can_take if payload.can_take is not None else invitation.can_take
-        new_can_delete = (
-            payload.can_delete if payload.can_delete is not None else invitation.can_delete
-        )
-        new_can_create = (
-            payload.can_create if payload.can_create is not None else invitation.can_create
-        )
-        new_can_edit = payload.can_edit if payload.can_edit is not None else invitation.can_edit
-        new_can_manage = (
-            payload.can_manage_team
-            if payload.can_manage_team is not None
-            else invitation.can_manage_team
-        )
+        if payload.scopes is not None:
+            new_scopes = self._normalize_requested_scopes(payload.scopes)
+        else:
+            new_scopes = self._apply_legacy_flags_to_scopes(
+                current_scopes,
+                can_view=payload.can_view,
+                can_take=payload.can_take,
+                can_delete=payload.can_delete,
+                can_create=payload.can_create,
+                can_edit=payload.can_edit,
+                can_manage_team=payload.can_manage_team,
+            )
 
-        self._validate_permission_consistency(
-            can_view=new_can_view,
-            can_take=new_can_take,
-            can_delete=new_can_delete,
-            can_create=new_can_create,
-            can_edit=new_can_edit,
-            can_manage_team=new_can_manage,
-        )
-
-        self._enforce_grantable_permissions(
-            actor=ctx.membership,
-            can_view=new_can_view and not invitation.can_view,
-            can_take=new_can_take and not invitation.can_take,
-            can_delete=new_can_delete and not invitation.can_delete,
-            can_create=new_can_create and not invitation.can_create,
-            can_edit=new_can_edit and not invitation.can_edit,
-            can_manage_team=new_can_manage and not invitation.can_manage_team,
+        self._validate_scopes_consistency(new_scopes)
+        self._enforce_grantable_scopes(
+            ctx=ctx,
+            newly_granted_scopes=new_scopes - current_scopes,
         )
 
         if "label" in payload.model_fields_set:
             cleaned_label = (payload.label or "").strip()
             invitation.label = cleaned_label if cleaned_label else None
 
-        invitation.can_view = new_can_view
-        invitation.can_take = new_can_take
-        invitation.can_delete = new_can_delete
-        invitation.can_create = new_can_create
-        invitation.can_edit = new_can_edit
-        invitation.can_manage_team = new_can_manage
+        synced_flags = scopes_to_legacy_flags(new_scopes)
+        invitation.can_view = synced_flags["can_view"]
+        invitation.can_take = synced_flags["can_take"]
+        invitation.can_delete = synced_flags["can_delete"]
+        invitation.can_create = synced_flags["can_create"]
+        invitation.can_edit = synced_flags["can_edit"]
+        invitation.can_manage_team = synced_flags["can_manage_team"]
+        self.rbac.seed_global_permissions()
+        self.rbac.set_invitation_permissions(invitation.id, new_scopes)
 
         self.audit.log(
             action="INVITATION_PERMISSIONS_UPDATED",
@@ -600,12 +719,7 @@ class TeamService:
             entity_id=invitation.id,
             details={
                 "label": invitation.label,
-                "can_view": invitation.can_view,
-                "can_take": invitation.can_take,
-                "can_delete": invitation.can_delete,
-                "can_create": invitation.can_create,
-                "can_edit": invitation.can_edit,
-                "can_manage_team": invitation.can_manage_team,
+                "scopes": ordered_scopes(new_scopes),
             },
             ip_address=ip_address,
         )
@@ -657,12 +771,7 @@ class TeamService:
         membership = self.tenants.create_member(
             tenant_id=invitation.tenant_id,
             user_id=user.id,
-            can_view=invitation.can_view,
-            can_take=invitation.can_take,
-            can_delete=invitation.can_delete,
-            can_create=invitation.can_create,
-            can_edit=invitation.can_edit,
-            can_manage_team=invitation.can_manage_team,
+            scopes=self._get_invitation_scopes(invitation),
         )
 
         now = datetime.now(timezone.utc)
@@ -755,12 +864,7 @@ class TeamService:
             member = self.tenants.create_member(
                 tenant_id=inv.tenant_id,
                 user_id=user.id,
-                can_view=inv.can_view,
-                can_take=inv.can_take,
-                can_delete=inv.can_delete,
-                can_create=inv.can_create,
-                can_edit=inv.can_edit,
-                can_manage_team=inv.can_manage_team,
+                scopes=self._get_invitation_scopes(inv),
             )
             inv.uses_count += 1
             inv.accepted_by_user_id = user.id
@@ -842,6 +946,8 @@ class TeamService:
             tenant_id=invitation.tenant_id,
             user_id=user.id,
         )
+        inv_scopes = self._get_invitation_scopes(invitation)
+        inv_flags = scopes_to_legacy_flags(inv_scopes)
         if existing_member is not None:
             if existing_member.is_active:
                 raise HTTPException(
@@ -849,23 +955,20 @@ class TeamService:
                     detail="Ya tienes acceso activo a este espacio.",
                 )
             existing_member.is_active = True
-            existing_member.can_view = invitation.can_view
-            existing_member.can_take = invitation.can_take
-            existing_member.can_delete = invitation.can_delete
-            existing_member.can_create = invitation.can_create
-            existing_member.can_edit = invitation.can_edit
-            existing_member.can_manage_team = invitation.can_manage_team
+            existing_member.can_view = inv_flags["can_view"]
+            existing_member.can_take = inv_flags["can_take"]
+            existing_member.can_delete = inv_flags["can_delete"]
+            existing_member.can_create = inv_flags["can_create"]
+            existing_member.can_edit = inv_flags["can_edit"]
+            existing_member.can_manage_team = inv_flags["can_manage_team"]
+            self.rbac.seed_global_permissions()
+            self.rbac.set_member_permissions(existing_member.id, inv_scopes)
             membership = existing_member
         else:
             membership = self.tenants.create_member(
                 tenant_id=invitation.tenant_id,
                 user_id=user.id,
-                can_view=invitation.can_view,
-                can_take=invitation.can_take,
-                can_delete=invitation.can_delete,
-                can_create=invitation.can_create,
-                can_edit=invitation.can_edit,
-                can_manage_team=invitation.can_manage_team,
+                scopes=inv_scopes,
             )
 
         user.failed_login_attempts = 0
@@ -911,7 +1014,7 @@ class TeamService:
             offset=offset,
         )
         return TeamMemberListResponse(
-            items=[TeamMemberRead.model_validate(m) for m in members],
+            items=[self._to_member_read(m) for m in members],
             total=total,
             limit=limit,
             offset=offset,
@@ -944,48 +1047,41 @@ class TeamService:
                 detail="No puedes modificar tus propios permisos.",
             )
 
-        if not ctx.membership.is_owner and target.can_manage_team:
+        current_scopes = set(resolve_member_scopes(self.db, target))
+        if not ctx.membership.is_owner and "team:manage" in current_scopes:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Solo el propietario puede modificar a otro gestor de invitados.",
             )
 
-        new_can_view = payload.can_view if payload.can_view is not None else target.can_view
-        new_can_take = payload.can_take if payload.can_take is not None else target.can_take
-        new_can_delete = payload.can_delete if payload.can_delete is not None else target.can_delete
-        new_can_create = payload.can_create if payload.can_create is not None else target.can_create
-        new_can_edit = payload.can_edit if payload.can_edit is not None else target.can_edit
-        new_can_manage = (
-            payload.can_manage_team
-            if payload.can_manage_team is not None
-            else target.can_manage_team
+        if payload.scopes is not None:
+            new_scopes = self._normalize_requested_scopes(payload.scopes)
+        else:
+            new_scopes = self._apply_legacy_flags_to_scopes(
+                current_scopes,
+                can_view=payload.can_view,
+                can_take=payload.can_take,
+                can_delete=payload.can_delete,
+                can_create=payload.can_create,
+                can_edit=payload.can_edit,
+                can_manage_team=payload.can_manage_team,
+            )
+
+        self._validate_scopes_consistency(new_scopes)
+        self._enforce_grantable_scopes(
+            ctx=ctx,
+            newly_granted_scopes=new_scopes - current_scopes,
         )
 
-        self._validate_permission_consistency(
-            can_view=new_can_view,
-            can_take=new_can_take,
-            can_delete=new_can_delete,
-            can_create=new_can_create,
-            can_edit=new_can_edit,
-            can_manage_team=new_can_manage,
-        )
-
-        self._enforce_grantable_permissions(
-            actor=ctx.membership,
-            can_view=new_can_view and not target.can_view,
-            can_take=new_can_take and not target.can_take,
-            can_delete=new_can_delete and not target.can_delete,
-            can_create=new_can_create and not target.can_create,
-            can_edit=new_can_edit and not target.can_edit,
-            can_manage_team=new_can_manage and not target.can_manage_team,
-        )
-
-        target.can_view = new_can_view
-        target.can_take = new_can_take
-        target.can_delete = new_can_delete
-        target.can_create = new_can_create
-        target.can_edit = new_can_edit
-        target.can_manage_team = new_can_manage
+        synced_flags = scopes_to_legacy_flags(new_scopes)
+        target.can_view = synced_flags["can_view"]
+        target.can_take = synced_flags["can_take"]
+        target.can_delete = synced_flags["can_delete"]
+        target.can_create = synced_flags["can_create"]
+        target.can_edit = synced_flags["can_edit"]
+        target.can_manage_team = synced_flags["can_manage_team"]
+        self.rbac.seed_global_permissions()
+        self.rbac.set_member_permissions(target.id, new_scopes)
 
         if payload.is_active is not None:
             target.is_active = payload.is_active
@@ -1001,17 +1097,12 @@ class TeamService:
             details={
                 "target_user_id": target.user_id,
                 "is_active": target.is_active,
-                "can_view": target.can_view,
-                "can_take": target.can_take,
-                "can_delete": target.can_delete,
-                "can_create": target.can_create,
-                "can_edit": target.can_edit,
-                "can_manage_team": target.can_manage_team,
+                "scopes": ordered_scopes(new_scopes),
             },
             ip_address=ip_address,
         )
         self.db.commit()
-        return TeamMemberRead.model_validate(target)
+        return self._to_member_read(target)
 
     def remove_member(
         self,
