@@ -27,7 +27,7 @@ router = APIRouter(prefix="/photos", tags=["photos"])
 def move_photos(
     payload: MovePhotosRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_permission("can_create")),
+    ctx: AuthContext = Depends(require_any_permission("can_create", "can_edit")),
     db: Session = Depends(get_db),
 ) -> list[PhotoRead]:
     """Mueve fotos entre la sección de fotos sueltas y cualquier subcarpeta (grupo) de la prenda."""

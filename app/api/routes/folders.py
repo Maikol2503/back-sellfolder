@@ -4,7 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPE
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import AuthContext, require_owner, require_permission
+from app.api.deps import AuthContext, require_any_permission, require_owner, require_permission
 from app.core.rate_limit import get_client_ip, rate_limit
 from app.db.session import get_db
 from app.schemas.catalog import (
@@ -201,7 +201,7 @@ def reorder_folder_photos(
     folder_id: str,
     payload: ReorderPhotosRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_permission("can_edit")),
+    ctx: AuthContext = Depends(require_any_permission("can_create", "can_edit")),
     db: Session = Depends(get_db),
 ) -> list[PhotoRead]:
     return PhotoService(db).reorder_photos(
