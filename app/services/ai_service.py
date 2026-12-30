@@ -29,8 +29,8 @@ from app.services.storage_service import (
 
 logger = logging.getLogger("sellfolder.ai")
 
-# Límites optimizados para máxima velocidad (~1.5 - 3.5 s) y mínimo coste de tokens
-MAX_AI_PHOTOS_PER_REQUEST = 12
+# Límites optimizados para leer todas las fotos de la carpeta (hasta 20) en collages ligeros
+MAX_AI_PHOTOS_PER_REQUEST = 20
 COLLAGE_PHOTOS_PER_SHEET = 6
 SINGLE_PHOTO_MAX_PX = 768       # Encaja en 1 solo tile de visión (~60-85 KB) con nitidez para etiquetas
 COLLAGE_CELL_WIDTH_PX = 420     # 3x2 = 1290x1075 px (~120-175 KB total por collage de 6 fotos)
@@ -719,9 +719,12 @@ class AIService:
                     )
             anti_dup_lines.append(
                 "PROHIBIDO devolver el mismo título o la misma descripción. "
-                "Cambia la combinación/orden de sinónimos y estilos en el título, usa otro emoji inicial "
-                "y otra redacción natural con palabras distintas en la descripción, y varía los hashtags finales "
-                "(sin inventar datos falsos)."
+                "IMPORTANTE: los datos reales y atributos del producto (marca, talla, composición/materiales "
+                "y sus porcentajes, estado, color y detalles técnicos) DEBEN mantenerse EXACTAMENTE IGUALES "
+                "en todas las carpetas porque es la misma prenda; NUNCA alteres ni cambies la composición "
+                "ni los atributos para diferenciar una carpeta de otra. "
+                "Varía ÚNICAMENTE la redacción: cambia el orden o sinónimos en el título, usa otro emoji "
+                "inicial, redacta la descripción con otras palabras y varía los hashtags finales."
             )
             user_prompt += "\n".join(anti_dup_lines)
 
