@@ -30,6 +30,35 @@ class PhotoRepository:
             stmt = stmt.where(Photo.deleted_at.is_(None))
         return self.db.scalar(stmt)
 
+    def get_light_for_url(
+        self,
+        tenant_id: str,
+        photo_id: str,
+    ) -> Optional[tuple[str, str, Optional[str], str, int, Optional[int], Optional[str], Optional[str]]]:
+        """Consulta ligera solo con los campos mínimos necesarios para firmar una URL R2."""
+        stmt = (
+            select(
+                Photo.id,
+                Photo.storage_key,
+                Photo.thumb_storage_key,
+                Photo.mime_type,
+                Photo.position,
+                Folder.folder_number,
+                Product.code,
+                Product.name,
+            )
+            .join(Product, Product.id == Photo.product_id)
+            .outerjoin(Folder, Folder.id == Photo.folder_id)
+            .where(
+                Photo.id == photo_id,
+                Photo.tenant_id == tenant_id,
+            )
+        )
+        row = self.db.execute(stmt).first()
+        if row is None:
+            return None
+        return (row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7])
+
     def get_product_for_photo(self, tenant_id: str, product_id: str) -> Optional[Product]:
         stmt = select(Product).where(
             Product.id == product_id,

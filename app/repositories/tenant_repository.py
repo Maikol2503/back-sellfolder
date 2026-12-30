@@ -129,6 +129,24 @@ class TenantRepository:
         )
         return self.db.scalar(stmt)
 
+    def get_active_membership_with_user(
+        self, tenant_id: str, user_id: str
+    ) -> Optional[TenantMember]:
+        """Carga membresía + usuario + espacio en una sola consulta SQL (ahorra 1 RTT por petición)."""
+        stmt = (
+            select(TenantMember)
+            .options(
+                joinedload(TenantMember.tenant),
+                joinedload(TenantMember.user),
+            )
+            .where(
+                TenantMember.tenant_id == tenant_id,
+                TenantMember.user_id == user_id,
+                TenantMember.is_active.is_(True),
+            )
+        )
+        return self.db.scalar(stmt)
+
     def get_membership_any_status(self, tenant_id: str, user_id: str) -> Optional[TenantMember]:
         stmt = select(TenantMember).where(
             TenantMember.tenant_id == tenant_id,

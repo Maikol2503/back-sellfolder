@@ -112,18 +112,29 @@ def get_current_context(
     user_id = str(payload["sub"])
     tenant_id = str(payload["tid"])
 
-    user = UserRepository(db).get_by_id(user_id)
+    membership = TenantRepository(db).get_active_membership_with_user(
+        tenant_id=tenant_id,
+        user_id=user_id,
+    )
+    if membership is None:
+        user = UserRepository(db).get_by_id(user_id)
+        if user is None or not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Usuario inactivo o no encontrado.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes acceso activo a este espacio.",
+        )
+
+    user = membership.user
     if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Usuario inactivo o no encontrado.",
         )
-
-    membership = TenantRepository(db).get_active_membership(
-        tenant_id=tenant_id,
-        user_id=user.id,
-    )
-    if membership is None or membership.tenant is None or not membership.tenant.is_active:
+    if membership.tenant is None or not membership.tenant.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No tienes acceso activo a este espacio.",

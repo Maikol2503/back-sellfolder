@@ -529,36 +529,26 @@ class PhotoService:
         Valida AuthContext + tenant_id y genera una Presigned URL de corta vida (TTL 6 min)
         para servir directamente `thumb` (WebP) o `full` desde Cloudflare R2 sin proxiar bytes.
         """
-        photo = self.photos.get_by_id(ctx.tenant.id, photo_id, include_trashed=True)
-        if photo is None:
+        meta = self.photos.get_light_for_url(ctx.tenant.id, photo_id)
+        if meta is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Foto no encontrada en este espacio.",
             )
 
-        if photo.folder_id is not None and photo.folder is not None and photo.folder.product is not None:
-            product = photo.folder.product
-            folder_tag = f"carpeta{photo.folder.folder_number}"
-        else:
-            product_opt = self.photos.get_product_for_photo(ctx.tenant.id, photo.product_id)
-            if product_opt is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Foto no encontrada en este espacio.",
-                )
-            product = product_opt
-            folder_tag = "suelta"
+        pid, storage_key, thumb_storage_key, mime_type, position, folder_number, product_code, product_name = meta
+        folder_tag = f"carpeta{folder_number}" if folder_number is not None else "suelta"
 
-        use_thumb = variant == "thumb" and bool(photo.thumb_storage_key)
+        use_thumb = variant == "thumb" and bool(thumb_storage_key)
         resolved_variant = "thumb" if use_thumb else "full"
-        target_key = photo.thumb_storage_key if use_thumb and photo.thumb_storage_key else photo.storage_key
-        resolved_mime = "image/webp" if use_thumb else photo.mime_type
+        target_key = thumb_storage_key if use_thumb and thumb_storage_key else storage_key
+        resolved_mime = "image/webp" if use_thumb else mime_type
 
         verify_key_belongs_to_tenant(target_key, ctx.tenant.id)
 
         ext = target_key.rsplit(".", 1)[-1] if "." in target_key else "jpg"
-        code_slug = slugify_text(product.code or product.name or "producto")
-        filename = f"{code_slug}_{folder_tag}_foto{photo.position:02d}.{ext}"
+        code_slug = slugify_text(product_code or product_name or "producto")
+        filename = f"{code_slug}_{folder_tag}_foto{position:02d}.{ext}"
         disposition = f'attachment; filename="{filename}"' if download else f'inline; filename="{filename}"'
 
         signed_url = self.storage.generate_presigned_get_url(
@@ -570,7 +560,7 @@ class PhotoService:
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=PRESIGNED_URL_TTL_SECONDS)
 
         return PhotoSignedUrlResponse(
-            photo_id=photo.id,
+            photo_id=pid,
             variant=resolved_variant,  # type: ignore[arg-type]
             delivery="presigned" if signed_url else "proxy",
             url=signed_url,
