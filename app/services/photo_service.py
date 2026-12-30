@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -15,7 +16,10 @@ from app.core.config import settings
 from app.core.events import resolve_task_queue, run_delete_storage_keys_job
 from app.core.image_security import (
     ImageOptimizationOptions,
+    SanitizedImage,
+    SanitizedThumbnail,
     generate_webp_thumbnail,
+    sanitize_and_create_thumbnail,
     sanitize_and_strip_exif,
     sanitize_display_filename,
 )
@@ -48,6 +52,18 @@ MAX_PHOTOS_PER_FOLDER = 60
 MAX_LOOSE_BATCH = 60
 READ_CHUNK_SIZE = 256 * 1024  # 256 KB
 PRESIGNED_URL_TTL_SECONDS = 360  # 6 minutos (TTL corto recomendado 5-10 min)
+IMAGE_CPU_CONCURRENCY = 4
+STORAGE_UPLOAD_CONCURRENCY = 8
+
+
+@dataclass
+class _PreparedPhotoItem:
+    idx: int
+    display_name: str
+    storage_key: str
+    thumb_storage_key: str
+    sanitized: SanitizedImage
+    thumb: SanitizedThumbnail
 
 
 @dataclass
@@ -110,71 +126,137 @@ class PhotoService:
         next_pos: int,
     ) -> list[PhotoRead]:
         max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-        opt_options = self._load_optimization_options(ctx.tenant.id)
+        tenant_id = ctx.tenant.id
+        user_id = ctx.user.id
+        opt_options = self._load_optimization_options(tenant_id)
+
+        # 1. Leer payloads de subida de forma asíncrona aplicando límite estricto por archivo
+        raw_inputs: list[tuple[int, Optional[str], bytes]] = []
+        for idx, upload in enumerate(files):
+            raw_bytes = await self._read_bounded_upload(upload, max_bytes)
+            raw_inputs.append((idx, upload.filename, raw_bytes))
+
+        # 2. Procesar Pillow (EXIF + optimización + miniatura WebP en una sola pasada) en paralelo
+        #    fuera del event loop. Si algún archivo es inválido, falla antes de subir nada a R2.
+        cpu_sem = asyncio.Semaphore(IMAGE_CPU_CONCURRENCY)
+
+        async def _prepare_single(
+            idx: int, orig_filename: Optional[str], payload: bytes
+        ) -> _PreparedPhotoItem:
+            async with cpu_sem:
+                sanitized, thumb = await asyncio.to_thread(
+                    sanitize_and_create_thumbnail,
+                    payload,
+                    opt_options,
+                )
+            display_name = sanitize_display_filename(
+                orig_filename or f"foto_{idx + 1}.{sanitized.extension}"
+            )
+            file_uuid = str(uuid.uuid4())
+            storage_key = build_tenant_photo_key(
+                tenant_id=tenant_id,
+                product_id=product_id,
+                folder_id=folder_id,
+                file_uuid=file_uuid,
+                extension=sanitized.extension,
+            )
+            thumb_storage_key = build_tenant_thumb_key(
+                tenant_id=tenant_id,
+                product_id=product_id,
+                folder_id=folder_id,
+                file_uuid=file_uuid,
+                extension=thumb.extension,
+            )
+            return _PreparedPhotoItem(
+                idx=idx,
+                display_name=display_name,
+                storage_key=storage_key,
+                thumb_storage_key=thumb_storage_key,
+                sanitized=sanitized,
+                thumb=thumb,
+            )
+
+        prepared_items: list[_PreparedPhotoItem] = list(
+            await asyncio.gather(
+                *(_prepare_single(idx, fname, data) for idx, fname, data in raw_inputs)
+            )
+        )
+        prepared_items.sort(key=lambda item: item.idx)
+
+        # 3. Subir en paralelo a Cloudflare R2 / disco tanto la foto principal como su miniatura
         saved_keys: list[str] = []
-        created_records = []
+        io_sem = asyncio.Semaphore(STORAGE_UPLOAD_CONCURRENCY)
 
+        async def _upload_object(key: str, content: bytes, mime_type: str) -> None:
+            async with io_sem:
+                await asyncio.to_thread(
+                    self.storage.save_bytes,
+                    key,
+                    content,
+                    mime_type,
+                )
+                saved_keys.append(key)
+
+        upload_tasks = []
+        for item in prepared_items:
+            upload_tasks.append(
+                _upload_object(
+                    item.storage_key,
+                    item.sanitized.content,
+                    item.sanitized.mime_type,
+                )
+            )
+            upload_tasks.append(
+                _upload_object(
+                    item.thumb_storage_key,
+                    item.thumb.content,
+                    item.thumb.mime_type,
+                )
+            )
+
+        upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
+        first_upload_error = next(
+            (res for res in upload_results if isinstance(res, BaseException)),
+            None,
+        )
+        if first_upload_error is not None:
+            self.db.rollback()
+            if saved_keys:
+                await asyncio.gather(
+                    *(asyncio.to_thread(self.storage.delete_file, key) for key in saved_keys),
+                    return_exceptions=True,
+                )
+            raise first_upload_error
+
+        # 4. Insertar todas las filas de fotos en un único flush contra MySQL/TiDB
         try:
-            for idx, upload in enumerate(files):
-                raw_bytes = await self._read_bounded_upload(upload, max_bytes)
-                sanitized = sanitize_and_strip_exif(raw_bytes, options=opt_options)
-                display_name = sanitize_display_filename(
-                    upload.filename or f"foto_{idx + 1}.{sanitized.extension}"
-                )
-
-                file_uuid = str(uuid.uuid4())
-                storage_key = build_tenant_photo_key(
-                    tenant_id=ctx.tenant.id,
+            photo_models = [
+                Photo(
+                    tenant_id=tenant_id,
                     product_id=product_id,
                     folder_id=folder_id,
-                    file_uuid=file_uuid,
-                    extension=sanitized.extension,
+                    uploaded_by_user_id=user_id,
+                    storage_key=item.storage_key,
+                    thumb_storage_key=item.thumb_storage_key,
+                    original_filename=item.display_name,
+                    mime_type=item.sanitized.mime_type,
+                    file_size_bytes=len(item.sanitized.content),
+                    width=item.sanitized.width,
+                    height=item.sanitized.height,
+                    position=next_pos + item.idx,
+                    sha256_hash=item.sanitized.sha256_hash,
                 )
-                thumb = generate_webp_thumbnail(sanitized.content)
-                thumb_storage_key = build_tenant_thumb_key(
-                    tenant_id=ctx.tenant.id,
-                    product_id=product_id,
-                    folder_id=folder_id,
-                    file_uuid=file_uuid,
-                    extension=thumb.extension,
-                )
-
-                self.storage.save_bytes(
-                    storage_key,
-                    sanitized.content,
-                    content_type=sanitized.mime_type,
-                )
-                saved_keys.append(storage_key)
-
-                self.storage.save_bytes(
-                    thumb_storage_key,
-                    thumb.content,
-                    content_type=thumb.mime_type,
-                )
-                saved_keys.append(thumb_storage_key)
-
-                photo = self.photos.create(
-                    tenant_id=ctx.tenant.id,
-                    product_id=product_id,
-                    folder_id=folder_id,
-                    uploaded_by_user_id=ctx.user.id,
-                    storage_key=storage_key,
-                    thumb_storage_key=thumb_storage_key,
-                    original_filename=display_name,
-                    mime_type=sanitized.mime_type,
-                    file_size_bytes=len(sanitized.content),
-                    width=sanitized.width,
-                    height=sanitized.height,
-                    position=next_pos + idx,
-                    sha256_hash=sanitized.sha256_hash,
-                )
-                created_records.append(photo)
-
+                for item in prepared_items
+            ]
+            created_records = self.photos.create_many(photo_models)
             return [PhotoRead.model_validate(p) for p in created_records]
         except Exception:
             self.db.rollback()
-            for key in saved_keys:
-                self.storage.delete_file(key)
+            if saved_keys:
+                await asyncio.gather(
+                    *(asyncio.to_thread(self.storage.delete_file, key) for key in saved_keys),
+                    return_exceptions=True,
+                )
             raise
 
     async def upload_loose_photos(

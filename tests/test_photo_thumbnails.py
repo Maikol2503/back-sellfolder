@@ -181,3 +181,52 @@ def test_alembic_migration_e7a3c5d91b24_upgrade_idempotent_and_downgrade(
     # Downgrade limpio
     _run(mig.downgrade)
     assert "thumb_storage_key" not in {c["name"] for c in sa.inspect(engine).get_columns("photos")}
+
+
+def test_parallel_batch_upload_preserves_order_and_prevents_orphan_files(
+    client: TestClient,
+) -> None:
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "batch_parallel@example.com",
+            "password": "Password123",
+            "full_name": "Maikol",
+            "store_name": "Tienda Batch",
+        },
+    ).json()
+    hdr = _auth_header(reg["tokens"]["access_token"])
+    tenant_id = reg["active_tenant"]["id"]
+
+    prod = client.post("/api/products", headers=hdr, json={"code": "BATCH-1"}).json()
+    fld = client.post(f"/api/products/{prod['id']}/folders", headers=hdr, json={}).json()
+
+    # 1. Si un lote contiene un archivo corrupto, falla antes de subir nada a storage ni dejar filas en BD
+    bad_batch = client.post(
+        f"/api/folders/{fld['id']}/photos",
+        headers=hdr,
+        files=[
+            ("files", ("ok_1.jpg", _make_large_jpeg(900, 1200), "image/jpeg")),
+            ("files", ("corrupto.jpg", b"not-an-image-payload", "image/jpeg")),
+            ("files", ("ok_2.jpg", _make_large_jpeg(800, 1000), "image/jpeg")),
+        ],
+    )
+    assert bad_batch.status_code == 415
+    tenant_dir = storage_service.storage_backend.base_dir / "tenants" / tenant_id
+    orphan_files = [p for p in tenant_dir.rglob("*") if p.is_file()] if tenant_dir.exists() else []
+    assert orphan_files == []
+
+    # 2. Subida en lote de 6 fotos en una sola petición conserva orden exacto 1..6 y genera 12 objetos (6 full + 6 thumb)
+    good_files = [
+        ("files", (f"prenda_{i}.jpg", _make_large_jpeg(1000 + i * 20, 1300), "image/jpeg"))
+        for i in range(1, 7)
+    ]
+    ok_batch = client.post(f"/api/folders/{fld['id']}/photos", headers=hdr, files=good_files)
+    assert ok_batch.status_code == 201
+    uploaded = ok_batch.json()
+    assert len(uploaded) == 6
+    assert [p["position"] for p in uploaded] == [1, 2, 3, 4, 5, 6]
+    assert [p["original_filename"] for p in uploaded] == [f"prenda_{i}.jpg" for i in range(1, 7)]
+
+    stored_files = [p for p in tenant_dir.rglob("*") if p.is_file()]
+    assert len(stored_files) == 12

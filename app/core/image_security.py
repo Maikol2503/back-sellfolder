@@ -97,18 +97,37 @@ def _encode_jpeg(rgb_img: Image.Image, quality: int, chroma_444: bool) -> bytes:
     return buf.getvalue()
 
 
-def sanitize_and_strip_exif(
+def _build_thumbnail_from_image(
+    transposed: Image.Image,
+    max_dimension_px: int = THUMB_MAX_DIMENSION_PX,
+    quality: int = THUMB_WEBP_QUALITY,
+) -> SanitizedThumbnail:
+    if _has_transparency(transposed):
+        thumb_img = transposed.convert("RGBA")
+    else:
+        thumb_img = transposed.convert("RGB")
+
+    thumb_img.thumbnail(
+        (max_dimension_px, max_dimension_px),
+        Image.Resampling.LANCZOS,
+    )
+    width, height = thumb_img.size
+    buf = io.BytesIO()
+    thumb_img.save(buf, format="WEBP", quality=quality, method=4)
+    return SanitizedThumbnail(
+        content=buf.getvalue(),
+        mime_type="image/webp",
+        extension="webp",
+        width=width,
+        height=height,
+    )
+
+
+def _sanitize_core(
     raw_bytes: bytes,
     options: Optional[ImageOptimizationOptions] = None,
-) -> SanitizedImage:
-    """
-    1. Comprueba magic bytes reales (JPEG, PNG o WEBP).
-    2. Decodifica píxeles reales con Pillow para descartar archivos corruptos o scripts camuflados.
-    3. Aplica la rotación EXIF en los píxeles (para que las fotos verticales del móvil no salgan giradas).
-    4. Optimiza peso sin pérdida visual (filtro Lanczos + muestreo de color 4:4:4 + compresión óptima)
-       según la configuración de la tienda, ideal para Vinted, Wallapop, Depop, eBay y Amazon.
-    5. Re-codifica desde cero eliminando 100% de metadatos EXIF, GPS, fecha y serie de cámara.
-    """
+    include_thumbnail: bool = False,
+) -> tuple[SanitizedImage, Optional[SanitizedThumbnail]]:
     if not _has_allowed_magic_bytes(raw_bytes):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -147,7 +166,6 @@ def sanitize_and_strip_exif(
                     ),
                 )
 
-            was_resized = False
             if (
                 opt.enabled
                 and opt.max_dimension_px > 0
@@ -157,7 +175,6 @@ def sanitize_and_strip_exif(
                 new_w = max(MIN_DIMENSION_PX, int(round(orig_width * scale)))
                 new_h = max(MIN_DIMENSION_PX, int(round(orig_height * scale)))
                 transposed = transposed.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                was_resized = True
 
             width, height = transposed.size
 
@@ -176,13 +193,14 @@ def sanitize_and_strip_exif(
 
             if target_format == "JPEG":
                 rgb_img = _flatten_onto_white_rgb(transposed)
+                use_chroma_444 = quality >= 90
                 clean_bytes = _encode_jpeg(
                     rgb_img,
                     quality=quality,
-                    chroma_444=(quality >= 90),
+                    chroma_444=use_chroma_444,
                 )
-                # Evita inflar el peso si el archivo de entrada ya pesaba menos que el JPEG 4:4:4
-                if opt.enabled and len(clean_bytes) > len(raw_bytes):
+                # Evita inflar el peso si el archivo de entrada ya pesaba menos que el JPEG de alta calidad
+                if opt.enabled and len(clean_bytes) > len(raw_bytes) and (use_chroma_444 or quality > 84):
                     alt_bytes = _encode_jpeg(
                         rgb_img,
                         quality=min(quality, 84),
@@ -199,7 +217,7 @@ def sanitize_and_strip_exif(
                     if _has_transparency(transposed)
                     else transposed.convert("RGB")
                 )
-                clean_img.save(output, format="WEBP", quality=quality, method=6)
+                clean_img.save(output, format="WEBP", quality=quality, method=4)
                 clean_bytes = output.getvalue()
                 mime_type, ext = "image/webp", "webp"
 
@@ -210,13 +228,14 @@ def sanitize_and_strip_exif(
                 else:
                     clean_img = Image.new(transposed.mode, transposed.size)
                     clean_img.putdata(list(transposed.getdata()))
-                clean_img.save(output, format="PNG", optimize=True, compress_level=9)
+                clean_img.save(output, format="PNG", optimize=True, compress_level=6)
                 clean_bytes = output.getvalue()
                 mime_type, ext = "image/png", "png"
 
             digest = hashlib.sha256(clean_bytes).hexdigest()
+            thumb = _build_thumbnail_from_image(transposed) if include_thumbnail else None
 
-            return SanitizedImage(
+            sanitized = SanitizedImage(
                 content=clean_bytes,
                 mime_type=mime_type,
                 extension=ext,
@@ -226,6 +245,7 @@ def sanitize_and_strip_exif(
                 original_height=orig_height,
                 sha256_hash=digest,
             )
+            return sanitized, thumb
     except Image.DecompressionBombError as exc:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -240,6 +260,34 @@ def sanitize_and_strip_exif(
         ) from exc
 
 
+def sanitize_and_strip_exif(
+    raw_bytes: bytes,
+    options: Optional[ImageOptimizationOptions] = None,
+) -> SanitizedImage:
+    """
+    1. Comprueba magic bytes reales (JPEG, PNG o WEBP).
+    2. Decodifica píxeles reales con Pillow para descartar archivos corruptos o scripts camuflados.
+    3. Aplica la rotación EXIF en los píxeles (para que las fotos verticales del móvil no salgan giradas).
+    4. Optimiza peso sin pérdida visual según la configuración de la tienda.
+    5. Re-codifica desde cero eliminando 100% de metadatos EXIF, GPS, fecha y serie de cámara.
+    """
+    sanitized, _ = _sanitize_core(raw_bytes, options=options, include_thumbnail=False)
+    return sanitized
+
+
+def sanitize_and_create_thumbnail(
+    raw_bytes: bytes,
+    options: Optional[ImageOptimizationOptions] = None,
+) -> tuple[SanitizedImage, SanitizedThumbnail]:
+    """
+    Optimiza la imagen principal y genera su miniatura WebP (400px) en una única decodificación
+    en memoria, evitando decodificar dos veces los píxeles por cada foto subida.
+    """
+    sanitized, thumb = _sanitize_core(raw_bytes, options=options, include_thumbnail=True)
+    assert thumb is not None
+    return sanitized, thumb
+
+
 def generate_webp_thumbnail(
     image_bytes: bytes,
     max_dimension_px: int = THUMB_MAX_DIMENSION_PX,
@@ -252,22 +300,8 @@ def generate_webp_thumbnail(
     with Image.open(io.BytesIO(image_bytes)) as img:
         img.load()
         transposed = ImageOps.exif_transpose(img)
-        if _has_transparency(transposed):
-            thumb_img = transposed.convert("RGBA")
-        else:
-            thumb_img = transposed.convert("RGB")
-
-        thumb_img.thumbnail(
-            (max_dimension_px, max_dimension_px),
-            Image.Resampling.LANCZOS,
-        )
-        width, height = thumb_img.size
-        buf = io.BytesIO()
-        thumb_img.save(buf, format="WEBP", quality=quality, method=5)
-        return SanitizedThumbnail(
-            content=buf.getvalue(),
-            mime_type="image/webp",
-            extension="webp",
-            width=width,
-            height=height,
+        return _build_thumbnail_from_image(
+            transposed,
+            max_dimension_px=max_dimension_px,
+            quality=quality,
         )

@@ -241,3 +241,10 @@ class PhotoRepository:
         self.db.add(photo)
         self.db.flush()
         return photo
+
+    def create_many(self, photos: list[Photo]) -> list[Photo]:
+        if not photos:
+            return []
+        self.db.add_all(photos)
+        self.db.flush()
+        return photos

@@ -2,6 +2,7 @@ from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import AuthContext, require_owner, require_permission
 from app.core.rate_limit import get_client_ip, rate_limit
@@ -53,7 +54,8 @@ async def generate_folder_details_preview_with_ai(
             )
         raw_loaded.append((content, mime))
 
-    return AIService(db).generate_preview_from_uploads(
+    return await run_in_threadpool(
+        AIService(db).generate_preview_from_uploads,
         ctx=ctx,
         raw_loaded_photos=raw_loaded,
         brand_hint=brand,
