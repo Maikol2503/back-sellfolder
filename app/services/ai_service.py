@@ -660,6 +660,13 @@ class AIService:
                 "y genera el contenido siguiendo estrictamente las reglas y el orden exigido."
             )
 
+        user_prompt += (
+            "\n\n⚠️ REGLA DE COMPOSICIÓN: Al indicar la composición o el tejido, solo añade "
+            "porcentajes (%) si puedes leer cada número con 100% de seguridad en la etiqueta. "
+            "Si no estás 100% seguro de los números, escribe únicamente el nombre de los materiales "
+            "sin números ni símbolo % (ej: 'Algodón y poliéster')."
+        )
+
         if hints:
             user_prompt += "\nDatos ya anotados en la ficha (úsalos si coinciden con las fotos): " + " · ".join(hints)
 

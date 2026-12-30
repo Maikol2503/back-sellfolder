@@ -89,14 +89,14 @@ Formato
 Debe incluir únicamente si se conoce:
 
 - Tipo de corte (regular, slim, oversize, cropped, recto, ancho, etc.).
-- Composición del tejido.
+- Composición del tejido (solo incluye porcentajes exactos si cada número se lee con 100% de claridad en la etiqueta; si no estás 100% seguro de los números, escribe únicamente el nombre de los materiales sin el % ni números, ej: algodón y poliéster).
 - Utilidad térmica o estacional del tejido.
 - Algún detalle relevante del diseño.
 
 Nunca
 
 - Inventar información.
-- Inventar composición.
+- Inventar composición ni estimar porcentajes.
 - Inventar medidas.
 - Inventar desperfectos.
 - Escribir frases como:
@@ -116,7 +116,7 @@ Copia exactamente este bloque rellenando únicamente los campos entre corchetes.
 • 🏷 𝗠𝗮𝗿𝗰𝗮: [marca]
 • 📐 𝗧𝗮𝗹𝗹𝗮: [talla]
 • 👌 𝗘𝘀𝘁𝗮𝗱𝗼: [Estado exacto; si detectas algún desperfecto o el usuario indica uno, añádelo aquí entre paréntesis, ej: Buen estado (pequeña mancha en la manga)]
-• 🧵 𝗧𝗲𝗷𝗶𝗱𝗼: [Composición y tipo de tejido si se detecta en la etiqueta o lo indica el usuario; si no se detecta, omite esta línea por completo]
+• 🧵 𝗧𝗲𝗷𝗶𝗱𝗼: [Composición y tipo de tejido si se detecta en la etiqueta o lo indica el usuario. Pon los porcentajes (%) únicamente si estás 100% seguro de cada número leído en la etiqueta; si hay cualquier duda con los números, pon solo el nombre de los materiales sin porcentajes (ej: Algodón y poliéster). Si no se detecta, omite esta línea por completo]
 • 🚚 𝗘𝗻𝘃𝗶𝗼: 24-48h
 
 📏 𝗠𝗲𝗱𝗶𝗱𝗮𝘀 aproximadas: En las fotos
