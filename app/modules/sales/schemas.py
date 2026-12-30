@@ -127,6 +127,7 @@ class SaleUpdate(BaseModel):
     shipping_label_url: Optional[str] = None
     notes: Optional[str] = None
     status: Optional[SaleStatus] = None
+    restore_product_available: Optional[bool] = None
     is_exported_excel: Optional[bool] = None
 
     @field_validator("sale_price", mode="before")

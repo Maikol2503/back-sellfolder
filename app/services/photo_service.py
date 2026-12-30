@@ -40,6 +40,7 @@ from app.schemas.catalog import (
     PhotoSignedUrlResponse,
     ReorderPhotosRequest,
 )
+from app.services.retention_service import RetentionService
 from app.services.storage_service import (
     StorageBackend,
     build_tenant_photo_key,
@@ -951,19 +952,32 @@ class PhotoService:
         folder_ids = {photo.folder_id} if photo.folder_id else set()
         product_ids = {photo.product_id}
 
-        self.db.delete(photo)
-        self.db.flush()
-        self._cleanup_empty_trashed_containers(ctx.tenant.id, folder_ids, product_ids)
-
-        self.audit.log(
-            action="PHOTO_PERMANENTLY_DELETED",
-            tenant_id=ctx.tenant.id,
-            user_id=ctx.user.id,
-            entity_type="photo",
-            entity_id=photo_id,
-            ip_address=ip_address,
+        archived_keys = RetentionService(self.db, storage=self.storage).archive_sale_cover_photos_before_permanent_delete(
+            ctx.tenant.id,
+            photo_ids={photo_id},
         )
-        self.db.commit()
+        try:
+            self.db.delete(photo)
+            self.db.flush()
+            self._cleanup_empty_trashed_containers(ctx.tenant.id, folder_ids, product_ids)
+
+            self.audit.log(
+                action="PHOTO_PERMANENTLY_DELETED",
+                tenant_id=ctx.tenant.id,
+                user_id=ctx.user.id,
+                entity_type="photo",
+                entity_id=photo_id,
+                ip_address=ip_address,
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            for key in archived_keys:
+                try:
+                    self.storage.delete_file(key)
+                except Exception:
+                    pass
+            raise
         resolve_task_queue(background_tasks=background_tasks).enqueue(
             run_delete_storage_keys_job,
             tenant_id=ctx.tenant.id,
@@ -984,33 +998,48 @@ class PhotoService:
         folder_ids: set[str] = set()
         product_ids: set[str] = set()
 
-        for pid in unique_ids:
-            photo = self.photos.get_by_id(ctx.tenant.id, pid, include_trashed=True)
-            if photo is None:
-                continue
-            verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
-            storage_keys.append(photo.storage_key)
-            if photo.thumb_storage_key:
-                verify_key_belongs_to_tenant(photo.thumb_storage_key, ctx.tenant.id)
-                storage_keys.append(photo.thumb_storage_key)
-            deleted_photos_count += 1
-            if photo.folder_id:
-                folder_ids.add(photo.folder_id)
-            product_ids.add(photo.product_id)
-            self.db.delete(photo)
+        archived_keys = RetentionService(self.db, storage=self.storage).archive_sale_cover_photos_before_permanent_delete(
+            ctx.tenant.id,
+            photo_ids=set(unique_ids),
+        )
+        try:
+            for pid in unique_ids:
+                photo = self.photos.get_by_id(ctx.tenant.id, pid, include_trashed=True)
+                if photo is None:
+                    continue
+                verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
+                storage_keys.append(photo.storage_key)
+                if photo.thumb_storage_key:
+                    verify_key_belongs_to_tenant(photo.thumb_storage_key, ctx.tenant.id)
+                    storage_keys.append(photo.thumb_storage_key)
+                deleted_photos_count += 1
+                if photo.folder_id:
+                    folder_ids.add(photo.folder_id)
+                product_ids.add(photo.product_id)
+                self.db.delete(photo)
+
+            if deleted_photos_count:
+                self.db.flush()
+                self._cleanup_empty_trashed_containers(ctx.tenant.id, folder_ids, product_ids)
+                self.audit.log(
+                    action="PHOTO_PERMANENTLY_DELETED",
+                    tenant_id=ctx.tenant.id,
+                    user_id=ctx.user.id,
+                    entity_type="photo",
+                    details={"photos_count": deleted_photos_count},
+                    ip_address=ip_address,
+                )
+                self.db.commit()
+        except Exception:
+            self.db.rollback()
+            for key in archived_keys:
+                try:
+                    self.storage.delete_file(key)
+                except Exception:
+                    pass
+            raise
 
         if deleted_photos_count:
-            self.db.flush()
-            self._cleanup_empty_trashed_containers(ctx.tenant.id, folder_ids, product_ids)
-            self.audit.log(
-                action="PHOTO_PERMANENTLY_DELETED",
-                tenant_id=ctx.tenant.id,
-                user_id=ctx.user.id,
-                entity_type="photo",
-                details={"photos_count": deleted_photos_count},
-                ip_address=ip_address,
-            )
-            self.db.commit()
             resolve_task_queue(background_tasks=background_tasks).enqueue(
                 run_delete_storage_keys_job,
                 tenant_id=ctx.tenant.id,
@@ -1042,58 +1071,73 @@ class PhotoService:
         trashed_photos = list(self.db.scalars(stmt).all())
         deleted_photos_count = len(trashed_photos)
         storage_keys: list[str] = []
-        for photo in trashed_photos:
-            verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
-            storage_keys.append(photo.storage_key)
-            if photo.thumb_storage_key:
-                verify_key_belongs_to_tenant(photo.thumb_storage_key, ctx.tenant.id)
-                storage_keys.append(photo.thumb_storage_key)
-            self.db.delete(photo)
 
-        self.db.flush()
-
-        empty_folders = list(
-            self.db.scalars(
-                select(Folder).where(
-                    Folder.tenant_id == ctx.tenant.id,
-                    Folder.deleted_at.is_not(None),
-                )
-            ).all()
+        archived_keys = RetentionService(self.db, storage=self.storage).archive_sale_cover_photos_before_permanent_delete(
+            ctx.tenant.id,
+            photo_ids={p.id for p in trashed_photos},
         )
-        for fld in empty_folders:
-            if self.photos.count_any_for_folder(ctx.tenant.id, fld.id) == 0:
-                self.db.delete(fld)
+        try:
+            for photo in trashed_photos:
+                verify_key_belongs_to_tenant(photo.storage_key, ctx.tenant.id)
+                storage_keys.append(photo.storage_key)
+                if photo.thumb_storage_key:
+                    verify_key_belongs_to_tenant(photo.thumb_storage_key, ctx.tenant.id)
+                    storage_keys.append(photo.thumb_storage_key)
+                self.db.delete(photo)
 
-        self.db.flush()
+            self.db.flush()
 
-        empty_products = list(
-            self.db.scalars(
-                select(Product).where(
-                    Product.tenant_id == ctx.tenant.id,
-                    Product.deleted_at.is_not(None),
-                )
-            ).all()
-        )
-        for prod in empty_products:
-            if self.photos.count_any_for_product(ctx.tenant.id, prod.id) == 0:
-                self.db.delete(prod)
-
-        if deleted_photos_count or empty_folders or empty_products:
-            self.audit.log(
-                action="PHOTO_PERMANENTLY_DELETED",
-                tenant_id=ctx.tenant.id,
-                user_id=ctx.user.id,
-                entity_type="photo",
-                details={"photos_count": deleted_photos_count},
-                ip_address=ip_address,
+            empty_folders = list(
+                self.db.scalars(
+                    select(Folder).where(
+                        Folder.tenant_id == ctx.tenant.id,
+                        Folder.deleted_at.is_not(None),
+                    )
+                ).all()
             )
-            self.db.commit()
-            if storage_keys:
-                resolve_task_queue(background_tasks=background_tasks).enqueue(
-                    run_delete_storage_keys_job,
+            for fld in empty_folders:
+                if self.photos.count_any_for_folder(ctx.tenant.id, fld.id) == 0:
+                    self.db.delete(fld)
+
+            self.db.flush()
+
+            empty_products = list(
+                self.db.scalars(
+                    select(Product).where(
+                        Product.tenant_id == ctx.tenant.id,
+                        Product.deleted_at.is_not(None),
+                    )
+                ).all()
+            )
+            for prod in empty_products:
+                if self.photos.count_any_for_product(ctx.tenant.id, prod.id) == 0:
+                    self.db.delete(prod)
+
+            if deleted_photos_count or empty_folders or empty_products:
+                self.audit.log(
+                    action="PHOTO_PERMANENTLY_DELETED",
                     tenant_id=ctx.tenant.id,
-                    storage_keys=storage_keys,
-                    delete_fn=self.storage.delete_file,
+                    user_id=ctx.user.id,
+                    entity_type="photo",
+                    details={"photos_count": deleted_photos_count},
+                    ip_address=ip_address,
                 )
+                self.db.commit()
+        except Exception:
+            self.db.rollback()
+            for key in archived_keys:
+                try:
+                    self.storage.delete_file(key)
+                except Exception:
+                    pass
+            raise
+
+        if (deleted_photos_count or empty_folders or empty_products) and storage_keys:
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                run_delete_storage_keys_job,
+                tenant_id=ctx.tenant.id,
+                storage_keys=storage_keys,
+                delete_fn=self.storage.delete_file,
+            )
 
         return BulkPhotosActionResponse(processed_count=deleted_photos_count)

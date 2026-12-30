@@ -275,30 +275,21 @@ def test_product_sku_uniqueness_and_trash_release_rules(client: TestClient) -> N
     assert dup_update.status_code == 409
     assert "activo" in dup_update.json()["detail"].lower()
 
-    # Enviar p1 a la papelera: su SKU queda reservado hasta restaurar o purgar
+    # Enviar p1 a la papelera: al volver a fotografiar/crear o renombrar con SKU-100 se libera sin 409
     assert client.delete(f"/api/products/{p1['id']}", headers=hdr).status_code == 204
 
-    trashed_create = client.post("/api/products", headers=hdr, json={"code": "SKU-100"})
-    assert trashed_create.status_code == 409
-    assert "papelera" in trashed_create.json()["detail"].lower()
+    reused_create = client.post("/api/products", headers=hdr, json={"code": "SKU-100"})
+    assert reused_create.status_code == 201
+    p3 = reused_create.json()
+    assert p3["code"] == "SKU-100"
 
-    trashed_update = client.patch(
-        f"/api/products/{p2['id']}",
-        headers=hdr,
-        json={"code": "SKU-100"},
-    )
-    assert trashed_update.status_code == 409
-    assert "papelera" in trashed_update.json()["detail"].lower()
-
-    # Restaurar p1 desde papelera funciona sin conflictos manteniendo SKU-100
+    # Restaurar p1 desde papelera funciona sin conflictos (queda con code=None porque p3 tomó SKU-100)
     restored = client.post(f"/api/products/{p1['id']}/restore", headers=hdr)
     assert restored.status_code == 200
-    assert restored.json()["code"] == "SKU-100"
+    assert restored.json()["code"] is None
 
-    # Enviar p1 de nuevo a papelera y vaciar papelera (incluso con 0 fotos) -> libera SKU-100
-    assert client.delete(f"/api/products/{p1['id']}", headers=hdr).status_code == 204
-    assert client.delete("/api/photos/trash/empty", headers=hdr).status_code == 200
-
+    # Marcar p3 como vendido y reutilizar SKU-100 en otro producto -> también funciona sin 409
+    assert client.post(f"/api/products/{p3['id']}/status", headers=hdr, json={"status": "sold"}).status_code == 200
     reused_update = client.patch(
         f"/api/products/{p2['id']}",
         headers=hdr,

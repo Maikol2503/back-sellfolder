@@ -26,6 +26,7 @@ from app.modules.fulfillment.schemas import (
 )
 from app.modules.sales.masters_service import build_tracking_url
 from app.modules.notifications.service import NotificationService
+from app.services.retention_service import is_sale_photo_expired
 
 
 class ShipmentService:
@@ -41,10 +42,18 @@ class ShipmentService:
         tenant_id: str,
         rows: list[Shipment],
     ) -> dict[str, Optional[str]]:
-        """Obtiene la portada (photo_id) por producto/carpeta en lote para vista rápida del empaquetador."""
+        """Obtiene la portada (photo_id) por producto/carpeta en lote para ventas < 90 días."""
+        now = datetime.now(timezone.utc)
+        eligible_rows = [
+            r
+            for r in rows
+            if r.sale is not None
+            and r.sale.product_id is not None
+            and not is_sale_photo_expired(r.sale.sold_at, now=now)
+        ]
         product_ids = {
             r.sale.product_id
-            for r in rows
+            for r in eligible_rows
             if r.sale is not None and r.sale.product_id is not None
         }
         if not product_ids:
@@ -55,9 +64,12 @@ class ShipmentService:
             .where(
                 Photo.tenant_id == tenant_id,
                 Photo.product_id.in_(product_ids),
-                Photo.deleted_at.is_(None),
             )
-            .order_by(Photo.position.asc(), Photo.created_at.asc())
+            .order_by(
+                Photo.deleted_at.is_not(None).asc(),
+                Photo.position.asc(),
+                Photo.created_at.asc(),
+            )
         )
         folder_cover: dict[str, str] = {}
         product_cover: dict[str, str] = {}
@@ -68,7 +80,7 @@ class ShipmentService:
                 product_cover[pid] = photo_id
 
         result: dict[str, Optional[str]] = {}
-        for r in rows:
+        for r in eligible_rows:
             if r.sale is None or r.sale.product_id is None:
                 continue
             if r.sale.folder_id and r.sale.folder_id in folder_cover:

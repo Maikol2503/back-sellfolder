@@ -148,6 +148,7 @@ def toggle_sale_excel(
 def delete_sale(
     sale_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: AuthContext = Depends(require_permission("sales:manage")),
     db: Session = Depends(get_db),
 ) -> Response:
@@ -155,6 +156,7 @@ def delete_sale(
         ctx=ctx,
         sale_id=sale_id,
         ip_address=get_client_ip(request),
+        background_tasks=background_tasks,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

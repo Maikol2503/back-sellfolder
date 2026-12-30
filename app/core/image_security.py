@@ -13,6 +13,8 @@ MAX_DIMENSION_PX = 20_000
 MIN_DIMENSION_PX = 16
 THUMB_MAX_DIMENSION_PX = 400
 THUMB_WEBP_QUALITY = 76
+SALE_ARCHIVE_MAX_DIMENSION_PX = 240
+SALE_ARCHIVE_WEBP_QUALITY = 38
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
@@ -305,3 +307,19 @@ def generate_webp_thumbnail(
             max_dimension_px=max_dimension_px,
             quality=quality,
         )
+
+
+def generate_ultra_light_archive_webp(
+    image_bytes: bytes,
+    max_dimension_px: int = SALE_ARCHIVE_MAX_DIMENSION_PX,
+    quality: int = SALE_ARCHIVE_WEBP_QUALITY,
+) -> SanitizedThumbnail:
+    """
+    Genera una miniatura de archivo de peso mínimo (~3-7 KB, máx. 240px WebP calidad baja)
+    para conservar la referencia visual de una venta viva cuando su producto se borra definitivamente.
+    """
+    return generate_webp_thumbnail(
+        image_bytes,
+        max_dimension_px=max_dimension_px,
+        quality=quality,
+    )

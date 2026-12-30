@@ -41,6 +41,7 @@ from app.schemas.catalog import (
 )
 from app.services.attribute_service import to_product_attribute_value_read
 from app.services.notification_service import NotificationDispatchBatch, NotificationService
+from app.services.retention_service import RetentionService
 from app.services.storage_service import storage_backend
 
 
@@ -164,14 +165,11 @@ class CatalogService:
 
     # ---------------- PRODUCTOS (PRODUCTS) ----------------
     # Regla de unicidad y reutilización de SKU (UNIQUE(tenant_id, code)):
-    # 1. El SKU (code) es único por tienda tanto para productos activos como en papelera
-    #    (deleted_at IS NOT NULL). Mantenerlo reservado en papelera garantiza que restaurar
-    #    un producto o sus fotos nunca falle por colisión con otro producto activo.
-    # 2. Se permiten múltiples productos sin SKU (code IS NULL) dentro de la misma tienda.
-    # 3. Para reutilizar un SKU de un producto en papelera, el propietario debe:
-    #    (a) restaurarlo y reutilizarlo o editar/vaciar su código, o
-    #    (b) eliminarlo definitivamente (permanent_delete_product / borrado definitivo de todas
-    #        sus fotos en papelera / empty_trash), lo que libera el SKU de inmediato.
+    # 1. El SKU (code) es único entre productos activos disponibles (`status='available'` y `deleted_at IS NULL`).
+    # 2. Se permiten múltiples productos sin SKU (`code IS NULL`) dentro de la misma tienda.
+    # 3. Si el SKU pertenece a un producto ya vendido (`sold`), archivado (`archived`) o en papelera
+    #    (`deleted_at IS NOT NULL`), al volver a fotografiar la prenda y usar el mismo SKU se libera
+    #    automáticamente `code = None` en el registro antiguo (las ventas conservan su `product_code_snapshot`).
 
     def _assert_product_code_available(
         self,
@@ -182,14 +180,10 @@ class CatalogService:
         existing = self.products.get_by_code_any_status(tenant_id, code)
         if existing is None or (exclude_product_id is not None and existing.id == exclude_product_id):
             return
-        if existing.deleted_at is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"El código '{code}' está reservado por un producto en la papelera. "
-                    "Restáuralo, cambia su código o elimínalo definitivamente (o vacía la papelera) para reutilizarlo."
-                ),
-            )
+        if existing.deleted_at is not None or existing.status in {"sold", "archived"}:
+            existing.code = None
+            self.db.flush()
+            return
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Ya existe un producto activo con el código '{code}' en tu espacio.",
@@ -766,17 +760,31 @@ class CatalogService:
                 if key
             }
         )
-        self.db.delete(product)
-        self.audit.log(
-            action="PRODUCT_PERMANENTLY_DELETED",
-            tenant_id=ctx.tenant.id,
-            user_id=ctx.user.id,
-            entity_type="product",
-            entity_id=product_id,
-            details={"code": code},
-            ip_address=ip_address,
+        # Si existe alguna venta viva (< 90 días), archivar su portada en baja calidad antes de borrar R2
+        archived_keys = RetentionService(self.db, storage=storage_backend).archive_sale_cover_photos_before_permanent_delete(
+            ctx.tenant.id,
+            product_ids={product_id},
         )
-        self.db.commit()
+        try:
+            self.db.delete(product)
+            self.audit.log(
+                action="PRODUCT_PERMANENTLY_DELETED",
+                tenant_id=ctx.tenant.id,
+                user_id=ctx.user.id,
+                entity_type="product",
+                entity_id=product_id,
+                details={"code": code},
+                ip_address=ip_address,
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            for key in archived_keys:
+                try:
+                    storage_backend.delete_file(key)
+                except Exception:
+                    pass
+            raise
 
         # Encolar primero generación de miniaturas + Web Push y después purga física en R2
         if deleted_batch is not None:
@@ -1194,16 +1202,29 @@ class CatalogService:
                 if key
             }
         )
-        self.db.delete(folder)
-        self.audit.log(
-            action="FOLDER_PERMANENTLY_DELETED",
-            tenant_id=ctx.tenant.id,
-            user_id=ctx.user.id,
-            entity_type="folder",
-            entity_id=folder_id,
-            ip_address=ip_address,
+        archived_keys = RetentionService(self.db, storage=storage_backend).archive_sale_cover_photos_before_permanent_delete(
+            ctx.tenant.id,
+            folder_ids={folder_id},
         )
-        self.db.commit()
+        try:
+            self.db.delete(folder)
+            self.audit.log(
+                action="FOLDER_PERMANENTLY_DELETED",
+                tenant_id=ctx.tenant.id,
+                user_id=ctx.user.id,
+                entity_type="folder",
+                entity_id=folder_id,
+                ip_address=ip_address,
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            for key in archived_keys:
+                try:
+                    storage_backend.delete_file(key)
+                except Exception:
+                    pass
+            raise
         if storage_keys:
             resolve_task_queue(background_tasks=background_tasks).enqueue(
                 run_delete_storage_keys_job,

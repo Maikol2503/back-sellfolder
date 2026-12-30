@@ -1,4 +1,7 @@
+import asyncio
+from contextlib import asynccontextmanager
 import logging
+import os
 
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,11 +9,46 @@ from fastapi.responses import JSONResponse
 
 from app.api.router import api_router
 from app.core.config import settings
+from app.services.retention_service import (
+    RETENTION_SWEEP_INTERVAL_SECONDS,
+    run_retention_sweep_with_new_session,
+)
 
 logger = logging.getLogger("sellfolder")
 
 # En producción ocultamos /docs y /openapi.json para no exponer el mapa de endpoints
 is_prod = settings.ENVIRONMENT == "production"
+
+
+async def _retention_background_loop() -> None:
+    """Ejecuta limpieza automática de papelera (>30 días) y fotos de ventas (>90 días) cada 6 horas."""
+    try:
+        await asyncio.sleep(45)
+        while True:
+            try:
+                await asyncio.to_thread(run_retention_sweep_with_new_session)
+            except Exception:
+                logger.exception("Error ejecutando barrido automático de retención")
+            await asyncio.sleep(RETENTION_SWEEP_INTERVAL_SECONDS)
+    except asyncio.CancelledError:
+        return
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    task = None
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        task = asyncio.create_task(_retention_background_loop())
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -18,6 +56,7 @@ app = FastAPI(
     docs_url=None if is_prod else "/docs",
     redoc_url=None if is_prod else "/redoc",
     openapi_url=None if is_prod else "/openapi.json",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(

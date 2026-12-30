@@ -45,6 +45,8 @@ from app.modules.sales.schemas import (
     SaleSummaryRead,
     SaleUpdate,
 )
+from app.core.events import resolve_task_queue, run_delete_storage_keys_job
+from app.services.retention_service import is_sale_photo_expired
 from app.shared.storage import backend as storage_service
 from app.modules.notifications.service import (
     NotificationDispatchBatch,
@@ -74,8 +76,14 @@ class SaleService:
         tenant_id: str,
         rows: list[Sale],
     ) -> dict[str, Optional[str]]:
-        """Obtiene la foto de portada (photo_id) en lote para ventas ligadas a productos del catálogo."""
-        product_ids = {r.product_id for r in rows if r.product_id is not None}
+        """Obtiene la foto de portada (photo_id) en lote para ventas activas (< 90 días)."""
+        now = datetime.now(timezone.utc)
+        eligible_rows = [
+            r
+            for r in rows
+            if r.product_id is not None and not is_sale_photo_expired(r.sold_at, now=now)
+        ]
+        product_ids = {r.product_id for r in eligible_rows if r.product_id is not None}
         if not product_ids:
             return {}
 
@@ -84,9 +92,12 @@ class SaleService:
             .where(
                 Photo.tenant_id == tenant_id,
                 Photo.product_id.in_(product_ids),
-                Photo.deleted_at.is_(None),
             )
-            .order_by(Photo.position.asc(), Photo.created_at.asc())
+            .order_by(
+                Photo.deleted_at.is_not(None).asc(),
+                Photo.position.asc(),
+                Photo.created_at.asc(),
+            )
         )
         folder_cover: dict[str, str] = {}
         product_cover: dict[str, str] = {}
@@ -97,7 +108,7 @@ class SaleService:
                 product_cover[pid] = photo_id
 
         result: dict[str, Optional[str]] = {}
-        for r in rows:
+        for r in eligible_rows:
             if r.product_id is None:
                 continue
             if r.folder_id and r.folder_id in folder_cover:
@@ -646,11 +657,12 @@ class SaleService:
                     if has_label:
                         activated_fulfillment = True
             if previous_sale_status != "cancelled" and payload.status == "cancelled":
-                self._restore_product_available_if_unshipped(
-                    ctx=ctx,
-                    sale=sale,
-                    ip_address=ip_address,
-                )
+                if payload.restore_product_available is not False:
+                    self._restore_product_available_if_unshipped(
+                        ctx=ctx,
+                        sale=sale,
+                        ip_address=ip_address,
+                    )
             elif previous_sale_status == "cancelled" and payload.status == "confirmed" and sale.product_id:
                 linked_product = self._lock_product_for_sale(ctx.tenant.id, sale.product_id)
                 if linked_product is not None and linked_product.status != "sold":
@@ -732,6 +744,7 @@ class SaleService:
         ctx: AuthContext,
         sale_id: str,
         ip_address: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         sale = self.sales.get_by_id(ctx.tenant.id, sale_id)
         if sale is None:
@@ -739,26 +752,43 @@ class SaleService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Venta no encontrada en este espacio.",
             )
+        was_already_cancelled = sale.status == "cancelled"
         sale.deleted_at = datetime.now(timezone.utc)
         sale.status = "cancelled"
         if sale.shipment is not None and sale.shipment.status != "shipped":
             sale.shipment.status = "cancelled"
-        self._restore_product_available_if_unshipped(
-            ctx=ctx,
-            sale=sale,
-            ip_address=ip_address,
-        )
+
+        # Al borrar una venta, eliminar definitivamente sus propios adjuntos (nunca toca fotos del catálogo)
+        attachment_keys: list[str] = []
+        for att in list(sale.attachments or []):
+            verify_key_belongs_to_tenant(att.storage_key, ctx.tenant.id)
+            attachment_keys.append(att.storage_key)
+            self.db.delete(att)
+
+        if not was_already_cancelled:
+            self._restore_product_available_if_unshipped(
+                ctx=ctx,
+                sale=sale,
+                ip_address=ip_address,
+            )
         self.audit.log(
             action="SALE_DELETED",
             tenant_id=ctx.tenant.id,
             user_id=ctx.user.id,
             entity_type="sale",
             entity_id=sale.id,
-            details={"sale_code": sale.sale_code},
+            details={"sale_code": sale.sale_code, "deleted_attachments": len(attachment_keys)},
             ip_address=ip_address,
         )
         shipment_id = sale.shipment.id if sale.shipment is not None else None
         self.db.commit()
+        if attachment_keys:
+            resolve_task_queue(background_tasks=background_tasks).enqueue(
+                run_delete_storage_keys_job,
+                tenant_id=ctx.tenant.id,
+                storage_keys=attachment_keys,
+                delete_fn=storage_service.storage_backend.delete_file,
+            )
         fulfillment_stream_broker.notify(
             ctx.tenant.id,
             "sale_deleted",
