@@ -23,10 +23,10 @@ class Settings(BaseSettings):
     # Seguridad: exige mínimo 32 caracteres para impedir arrancar con claves débiles
     SECRET_KEY: str = Field(..., min_length=32)
 
-    # Base de datos MySQL
+    # Base de datos MySQL / TiDB Cloud (10 base + 15 overflow = 25 máx.)
     DATABASE_URL: str = Field(..., min_length=10)
-    DB_POOL_SIZE: int = Field(default=2, ge=1, le=50)
-    DB_MAX_OVERFLOW: int = Field(default=1, ge=0, le=50)
+    DB_POOL_SIZE: int = Field(default=10, ge=1, le=50)
+    DB_MAX_OVERFLOW: int = Field(default=15, ge=0, le=50)
 
     # Frontend y CORS
     FRONTEND_URL: str = "http://localhost:4200"

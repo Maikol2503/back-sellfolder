@@ -322,9 +322,23 @@ class ProductRepository:
                 Folder.is_taken.is_(True),
             )
         )
-        # Prioridad de listado: 0 = ninguna carpeta apartada por nadie (arriba),
-        # 1 = al menos una carpeta apartada (abajo)
-        taken_rank_expr = case((has_any_taken_sq, 1), else_=0)
+        has_any_free_sq = exists(
+            select(1).where(
+                Folder.product_id == Product.id,
+                Folder.tenant_id == tenant_id,
+                Folder.deleted_at.is_(None),
+                Folder.is_taken.is_(False),
+            )
+        )
+        # Prioridad de listado:
+        # 0 = ninguna carpeta apartada por nadie (arriba)
+        # 1 = tiene carpetas apartadas y también disponibles (abajo)
+        # 2 = todas sus carpetas están apartadas sin disponibles (al final en "Todos")
+        taken_rank_expr = case(
+            (and_(has_any_taken_sq, has_any_free_sq), 1),
+            (has_any_taken_sq, 2),
+            else_=0,
+        )
 
         page_filters = list(filters)
         if cursor:
