@@ -176,10 +176,9 @@ def test_full_vinted_workflow_exif_zip_permissions_and_audit(client: TestClient)
     sold_take = client.post(f"/api/folders/{g2['id']}/take", headers=hdr_mama)
     assert sold_take.status_code == 409
 
-    # 5. Mamá (can_delete=True) puede enviar foto a papelera, pero NO borrarla definitivamente (403)
+    # 5. Mamá (can_delete=True) puede enviar foto a papelera y eliminarla definitivamente
     assert client.delete(f"/api/photos/{photo['id']}", headers=hdr_mama).status_code == 204
-    assert client.delete(f"/api/photos/{photo['id']}/permanent", headers=hdr_mama).status_code == 403
-    assert client.delete(f"/api/photos/{photo['id']}/permanent", headers=hdr_a).status_code == 204
+    assert client.delete(f"/api/photos/{photo['id']}/permanent", headers=hdr_mama).status_code == 204
 
     # 6. Historial de auditoría exclusivo del dueño
     assert client.get("/api/audit", headers=hdr_mama).status_code == 403

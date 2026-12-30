@@ -113,23 +113,40 @@ def test_individual_photo_trash_selective_revive_and_orphan_cleanup(
     assert len(revived_detail.json()["folders"][0]["photos"]) == 1
     assert revived_detail.json()["folders"][0]["photos"][0]["id"] == p1_id
 
-    # 4. Empleado NO puede borrar definitivo ni vaciar papelera (403)
+    # 4. Empleado SIN can_delete NO puede borrar definitivo ni vaciar papelera (403);
+    #    empleado CON can_delete (Mamá) sí puede borrar definitivo desde papelera
+    inv_ro = client.post(
+        "/api/team/invitations",
+        headers=hdr_a,
+        json={"label": "Lector", "invited_email": "trash_ro@example.com", "can_delete": False},
+    ).json()
+    ro = client.post(
+        "/api/team/invitations/accept-register",
+        json={
+            "token": inv_ro["invite_token"],
+            "email": "trash_ro@example.com",
+            "password": "Password123",
+            "full_name": "Lector",
+        },
+    ).json()
+    hdr_ro = _auth_header(ro["tokens"]["access_token"])
+
     assert (
         client.post(
             "/api/photos/bulk-permanent-delete",
-            headers=hdr_mama,
+            headers=hdr_ro,
             json={"photo_ids": [p2_id]},
         ).status_code
         == 403
     )
-    assert client.delete("/api/photos/trash/empty", headers=hdr_mama).status_code == 403
+    assert client.delete("/api/photos/trash/empty", headers=hdr_ro).status_code == 403
 
-    # 5. Al enviar todo el producto a papelera y eliminar definitivamente todas sus fotos,
+    # 5. Al enviar todo el producto a papelera y eliminar definitivamente todas sus fotos (con can_delete=True),
     #    el contenedor vacío #7777 se limpia automáticamente permitiendo reutilizar el código 7777
     assert client.delete(f"/api/products/{garment['id']}", headers=hdr_a).status_code == 204
     perm_del = client.post(
         "/api/photos/bulk-permanent-delete",
-        headers=hdr_a,
+        headers=hdr_mama,
         json={"photo_ids": [p1_id, p2_id, p3_id]},
     )
     assert perm_del.status_code == 200

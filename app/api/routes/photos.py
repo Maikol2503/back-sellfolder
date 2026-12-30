@@ -6,7 +6,6 @@ from sqlalchemy.orm import Session
 from app.api.deps import (
     AuthContext,
     require_any_permission,
-    require_owner,
     require_permission,
 )
 from app.core.rate_limit import get_client_ip
@@ -154,10 +153,10 @@ def bulk_permanent_delete_photos(
     payload: BulkPhotosActionRequest,
     request: Request,
     background_tasks: BackgroundTasks,
-    ctx: AuthContext = Depends(require_owner),
+    ctx: AuthContext = Depends(require_permission("can_delete")),
     db: Session = Depends(get_db),
 ) -> BulkPhotosActionResponse:
-    """Elimina definitivamente de MySQL y Cloudflare R2 varias fotos seleccionadas (exclusivo del dueño)."""
+    """Elimina definitivamente de MySQL y Cloudflare R2 varias fotos seleccionadas (requiere permiso de eliminar)."""
     return PhotoService(db).bulk_permanent_delete_photos(
         ctx=ctx,
         photo_ids=payload.photo_ids,
@@ -170,10 +169,10 @@ def bulk_permanent_delete_photos(
 def empty_photo_trash(
     request: Request,
     background_tasks: BackgroundTasks,
-    ctx: AuthContext = Depends(require_owner),
+    ctx: AuthContext = Depends(require_permission("can_delete")),
     db: Session = Depends(get_db),
 ) -> BulkPhotosActionResponse:
-    """Vacía por completo la papelera de la tienda en MySQL y Cloudflare R2 (exclusivo del dueño)."""
+    """Vacía por completo la papelera de la tienda en MySQL y Cloudflare R2 (requiere permiso de eliminar)."""
     return PhotoService(db).empty_trash(
         ctx=ctx,
         ip_address=get_client_ip(request),
@@ -186,10 +185,10 @@ def permanent_delete_photo(
     photo_id: str,
     request: Request,
     background_tasks: BackgroundTasks,
-    ctx: AuthContext = Depends(require_owner),
+    ctx: AuthContext = Depends(require_permission("can_delete")),
     db: Session = Depends(get_db),
 ) -> Response:
-    """Elimina definitivamente la foto de MySQL y Cloudflare R2 (exclusivo del dueño)."""
+    """Elimina definitivamente la foto de MySQL y Cloudflare R2 (requiere permiso de eliminar)."""
     PhotoService(db).permanent_delete_photo(
         ctx=ctx,
         photo_id=photo_id,
