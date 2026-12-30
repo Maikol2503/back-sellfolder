@@ -83,13 +83,13 @@ def test_tenant_settings_extensibility_and_visually_lossless_optimization(
     assert client.get("/api/settings", headers=hdr_emp).status_code == 403
     assert client.patch("/api/settings", headers=hdr_emp, json={"image_quality": 80}).status_code == 403
 
-    # 1. Lectura inicial devuelve defaults estilo Vinted (1080px, 76%, jpeg)
+    # 1. Lectura inicial devuelve defaults alta nitidez Vinted (1600px, 88%, jpeg)
     default_cfg = client.get("/api/settings", headers=hdr_a)
     assert default_cfg.status_code == 200
     cfg_data = default_cfg.json()
     assert cfg_data["image_optimization_enabled"] is True
-    assert cfg_data["image_max_dimension_px"] == 1080
-    assert cfg_data["image_quality"] == 76
+    assert cfg_data["image_max_dimension_px"] == 1600
+    assert cfg_data["image_quality"] == 88
     assert cfg_data["image_output_format"] == "jpeg"
     assert "extra_settings" not in cfg_data
 
@@ -120,20 +120,20 @@ def test_tenant_settings_extensibility_and_visually_lossless_optimization(
         headers=hdr_a,
         json={
             "store_name": "Tienda Maikol Pro",
-            "image_max_dimension_px": 1600,
+            "image_max_dimension_px": 1200,
             "image_quality": 85,
             "image_output_format": "webp",
         },
     )
     assert upd_1.status_code == 200
     assert upd_1.json()["store_name"] == "Tienda Maikol Pro"
-    assert upd_1.json()["image_max_dimension_px"] == 1600
+    assert upd_1.json()["image_max_dimension_px"] == 1200
     assert upd_1.json()["image_output_format"] == "webp"
     assert "extra_settings" not in upd_1.json()
 
-    # Aislamiento multitenant: Tienda B sigue intacta con 1080px y jpeg
+    # Aislamiento multitenant: Tienda B sigue intacta con 1600px y jpeg
     cfg_b = client.get("/api/settings", headers=hdr_b).json()
-    assert cfg_b["image_max_dimension_px"] == 1080
+    assert cfg_b["image_max_dimension_px"] == 1600
     assert cfg_b["image_output_format"] == "jpeg"
     assert "extra_settings" not in cfg_b
 
@@ -148,7 +148,7 @@ def test_tenant_settings_extensibility_and_visually_lossless_optimization(
     assert up_real.status_code == 201
     saved_photo = up_real.json()[0]
     assert saved_photo["mime_type"] == "image/webp"
-    assert saved_photo["width"] == 1600 and saved_photo["height"] == 1200
+    assert saved_photo["width"] == 1200 and saved_photo["height"] == 900
     assert saved_photo["file_size_bytes"] < len(heavy_png) * 0.35
 
 

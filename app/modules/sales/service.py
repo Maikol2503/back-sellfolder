@@ -895,7 +895,7 @@ class SaleService:
             opt_options = ImageOptimizationOptions(
                 enabled=tenant_cfg.image_optimization_enabled if tenant_cfg else True,
                 max_dimension_px=tenant_cfg.image_max_dimension_px if tenant_cfg else 1600,
-                quality=tenant_cfg.image_quality if tenant_cfg else 82,
+                quality=tenant_cfg.image_quality if tenant_cfg else 88,
                 output_format=tenant_cfg.image_output_format if tenant_cfg else "jpeg",
             )
             sanitized = sanitize_and_strip_exif(raw_bytes, options=opt_options)

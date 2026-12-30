@@ -62,6 +62,44 @@ def keyset_predicate(
     )
 
 
+def encode_ranked_keyset_cursor(rank: int, ts: datetime, row_id: str) -> str:
+    """Codifica un cursor opaco URL-safe para `(rank ASC, timestamp DESC, id DESC)`."""
+    if ts.tzinfo is None:
+        normalized = ts.replace(tzinfo=timezone.utc)
+    else:
+        normalized = ts.astimezone(timezone.utc)
+    raw = f"{rank}|{normalized.isoformat()}|{row_id}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_ranked_keyset_cursor(cursor: str) -> tuple[int, datetime, str]:
+    """Decodifica un cursor con prioridad `(rank, ts, id)` (compatible con formato legacy `ts|id`)."""
+    try:
+        cleaned = cursor.strip()
+        padding = "=" * (-len(cleaned) % 4)
+        decoded = base64.urlsafe_b64decode(cleaned + padding).decode("utf-8")
+        parts = decoded.split("|")
+        if len(parts) == 3:
+            rank = int(parts[0])
+            ts_str, row_id = parts[1], parts[2]
+        elif len(parts) == 2:
+            rank = 0
+            ts_str, row_id = parts[0], parts[1]
+        else:
+            raise ValueError("invalid parts")
+        if not row_id:
+            raise ValueError("empty row_id")
+        parsed_ts = datetime.fromisoformat(ts_str)
+        if parsed_ts.tzinfo is None:
+            parsed_ts = parsed_ts.replace(tzinfo=timezone.utc)
+        return rank, parsed_ts, row_id
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cursor de paginación inválido.",
+        ) from exc
+
+
 def compute_next_cursor(
     rows: list,
     limit: int,

@@ -36,12 +36,12 @@ class TenantSettings(Base, TimestampMixin):
     )
     image_max_dimension_px: Mapped[int] = mapped_column(
         Integer,
-        default=1080,
+        default=1600,
         nullable=False,
     )
     image_quality: Mapped[int] = mapped_column(
         Integer,
-        default=76,
+        default=88,
         nullable=False,
     )
     image_output_format: Mapped[str] = mapped_column(

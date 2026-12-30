@@ -3,12 +3,12 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import exists, false, func, or_, select
+from sqlalchemy import and_, case, exists, false, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.pagination import (
-    compute_next_cursor,
-    decode_keyset_cursor,
+    decode_ranked_keyset_cursor,
+    encode_ranked_keyset_cursor,
     keyset_predicate,
 )
 
@@ -314,18 +314,34 @@ class ProductRepository:
             .scalar_subquery()
         )
 
+        has_any_taken_sq = exists(
+            select(1).where(
+                Folder.product_id == Product.id,
+                Folder.tenant_id == tenant_id,
+                Folder.deleted_at.is_(None),
+                Folder.is_taken.is_(True),
+            )
+        )
+        # Prioridad de listado: 0 = ninguna carpeta apartada por nadie (arriba),
+        # 1 = al menos una carpeta apartada (abajo)
+        taken_rank_expr = case((has_any_taken_sq, 1), else_=0)
+
         page_filters = list(filters)
         if cursor:
-            cursor_ts, cursor_id = decode_keyset_cursor(cursor)
+            cursor_rank, cursor_ts, cursor_id = decode_ranked_keyset_cursor(cursor)
             dialect = self.db.get_bind().dialect.name if self.db.get_bind() is not None else ""
+            ts_id_pred = keyset_predicate(
+                Product.created_at,
+                Product.id,
+                cursor_ts,
+                cursor_id,
+                direction="desc",
+                naive_ts=(dialect == "sqlite"),
+            )
             page_filters.append(
-                keyset_predicate(
-                    Product.created_at,
-                    Product.id,
-                    cursor_ts,
-                    cursor_id,
-                    direction="desc",
-                    naive_ts=(dialect == "sqlite"),
+                or_(
+                    taken_rank_expr > cursor_rank,
+                    and_(taken_rank_expr == cursor_rank, ts_id_pred),
                 )
             )
 
@@ -336,20 +352,22 @@ class ProductRepository:
                 avail_folders_sq.label("available_folders_count"),
                 loose_photos_sq.label("loose_photos_count"),
                 cover_photo_sq.label("cover_photo_id"),
+                taken_rank_expr.label("taken_rank"),
             )
             .where(*page_filters)
-            .order_by(Product.created_at.desc(), Product.id.desc())
+            .order_by(taken_rank_expr.asc(), Product.created_at.desc(), Product.id.desc())
             .limit(limit + 1)
         )
         if not cursor and offset > 0:
             items_stmt = items_stmt.offset(offset)
 
         raw_rows = list(self.db.execute(items_stmt).all())
-        rows, has_more, next_cursor = compute_next_cursor(
-            raw_rows,
-            limit,
-            ts_getter=lambda r: r[0].created_at,
-            id_getter=lambda r: r[0].id,
+        has_more = len(raw_rows) > limit
+        rows = raw_rows[:limit]
+        next_cursor = (
+            encode_ranked_keyset_cursor(int(rows[-1][5] or 0), rows[-1][0].created_at, rows[-1][0].id)
+            if has_more and rows
+            else None
         )
         product_ids = [row[0].id for row in rows]
         taken_names_by_product: dict[str, list[str]] = {}

@@ -7,6 +7,16 @@ from typing import Optional
 from fastapi import HTTPException, status
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+try:
+    from PIL import ImageCms
+
+    _SRGB_PROFILE = ImageCms.createProfile("sRGB")
+    _SRGB_PROFILE_BYTES: Optional[bytes] = ImageCms.ImageCmsProfile(_SRGB_PROFILE).tobytes()
+except Exception:
+    ImageCms = None  # type: ignore[assignment]
+    _SRGB_PROFILE = None
+    _SRGB_PROFILE_BYTES = None
+
 # Defensa contra bombas de descompresión (soporta hasta ~150 MP por foto individual)
 MAX_IMAGE_PIXELS = 160_000_000
 MAX_DIMENSION_PX = 20_000
@@ -15,16 +25,18 @@ THUMB_MAX_DIMENSION_PX = 400
 THUMB_WEBP_QUALITY = 76
 SALE_ARCHIVE_MAX_DIMENSION_PX = 240
 SALE_ARCHIVE_WEBP_QUALITY = 38
+TARGET_MAX_JPEG_BYTES = 500 * 1024  # Tope objetivo para alta nitidez (300-500 KB)
+MIN_ITERATIVE_JPEG_QUALITY = 82     # Piso mínimo de calidad en ajuste iterativo
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
 @dataclass
 class ImageOptimizationOptions:
-    """Parámetros de optimización sin pérdida visual configurables por tienda."""
+    """Parámetros de optimización de alta nitidez configurables por tienda."""
 
     enabled: bool = True
-    max_dimension_px: int = 1080  # 0 = mantener resolución original (1080px estilo Vinted ~60 KB)
-    quality: int = 76  # 55..98 (76 + 4:2:0 logra ~50-90 KB con nitidez textil)
+    max_dimension_px: int = 1600  # 0 = mantener resolución original (1600px margen extra para Vinted)
+    quality: int = 88  # 55..98 (85-90% + 4:4:4 conserva nitidez de etiquetas ~300-500 KB)
     output_format: str = "jpeg"  # "jpeg" | "webp" | "original"
 
 
@@ -86,17 +98,88 @@ def _flatten_onto_white_rgb(im: Image.Image) -> Image.Image:
     return im.convert("RGB")
 
 
-def _encode_jpeg(rgb_img: Image.Image, quality: int, chroma_444: bool) -> bytes:
+def _convert_to_srgb(im: Image.Image, icc_profile: Optional[bytes]) -> Image.Image:
+    """
+    Convierte los píxeles desde el perfil ICC incrustado (ej. Display P3 de iPhone/Android
+    o Adobe RGB) al espacio estándar sRGB antes de descartar metadatos, evitando que los
+    colores se vean apagados/opacos en web y marketplaces como Vinted.
+    """
+    if not icc_profile or ImageCms is None or _SRGB_PROFILE is None:
+        return im
+    try:
+        src_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))
+        target_mode = "RGBA" if _has_transparency(im) else "RGB"
+        work = im if im.mode == target_mode else im.convert(target_mode)
+        converted = ImageCms.profileToProfile(
+            work,
+            src_profile,
+            _SRGB_PROFILE,
+            renderingIntent=ImageCms.Intent.PERCEPTUAL,
+            outputMode=target_mode,
+        )
+        return converted if converted is not None else im
+    except Exception:
+        return im
+
+
+def _encode_jpeg(
+    rgb_img: Image.Image,
+    quality: int,
+    subsampling: int = 0,
+    icc_profile: Optional[bytes] = None,
+) -> bytes:
+    """
+    Codifica JPEG limpio sin metadatos EXIF, conservando el perfil de color sRGB.
+    subsampling: 0 = 4:4:4 (máxima nitidez en textos/etiquetas), 1 = 4:2:2, 2 = 4:2:0.
+    """
     buf = io.BytesIO()
-    rgb_img.save(
-        buf,
-        format="JPEG",
-        quality=quality,
-        subsampling=0 if chroma_444 else 2,
-        optimize=True,
-        progressive=True,
-    )
+    save_kwargs: dict = {
+        "format": "JPEG",
+        "quality": quality,
+        "subsampling": subsampling,
+        "optimize": True,
+        "progressive": True,
+    }
+    if icc_profile:
+        save_kwargs["icc_profile"] = icc_profile
+    rgb_img.save(buf, **save_kwargs)
     return buf.getvalue()
+
+
+def _encode_high_sharpness_jpeg(
+    rgb_img: Image.Image,
+    target_quality: int,
+    apply_size_cap: bool,
+    icc_profile: Optional[bytes] = None,
+) -> bytes:
+    """
+    Codifica en JPEG priorizando nitidez de etiquetas (4:4:4, o 4:2:2 si supera 500 KB)
+    sin caer en 4:2:0 agresivo cuando la calidad configurada es >= 82 %.
+    """
+    if target_quality < MIN_ITERATIVE_JPEG_QUALITY:
+        return _encode_jpeg(rgb_img, quality=target_quality, subsampling=2, icc_profile=icc_profile)
+
+    best_bytes = _encode_jpeg(rgb_img, quality=target_quality, subsampling=0, icc_profile=icc_profile)
+    if not apply_size_cap or len(best_bytes) <= TARGET_MAX_JPEG_BYTES:
+        return best_bytes
+
+    # Ajuste iterativo suave manteniendo 4:4:4 hasta el mínimo de 82 %
+    q = target_quality - 2
+    while q >= MIN_ITERATIVE_JPEG_QUALITY:
+        candidate = _encode_jpeg(rgb_img, quality=q, subsampling=0, icc_profile=icc_profile)
+        best_bytes = candidate
+        if len(candidate) <= TARGET_MAX_JPEG_BYTES:
+            return candidate
+        q -= 2
+
+    # Si con 4:4:4 aún supera 500 KB, probar 4:2:2 (subsampling=1) conservando >= 82 %
+    for q_422 in (min(target_quality, 86), 84, MIN_ITERATIVE_JPEG_QUALITY):
+        candidate = _encode_jpeg(rgb_img, quality=q_422, subsampling=1, icc_profile=icc_profile)
+        best_bytes = candidate
+        if len(candidate) <= TARGET_MAX_JPEG_BYTES:
+            return candidate
+
+    return best_bytes
 
 
 def _build_thumbnail_from_image(
@@ -147,11 +230,17 @@ def _sanitize_core(
                     detail="Formato de imagen no soportado.",
                 )
 
+            # Capturar perfil ICC original (Display P3 / Adobe RGB) ANTES de exif_transpose
+            raw_icc = img.info.get("icc_profile")
+
             # Fuerza decodificación completa de píxeles (detecta archivos truncados o maliciosos)
             img.load()
 
             # Aplica orientación EXIF antes de borrar los metadatos
             transposed = ImageOps.exif_transpose(img)
+            # Convierte los colores a sRGB real para no perder viveza al descartar perfiles wide-gamut
+            transposed = _convert_to_srgb(transposed, raw_icc)
+            out_icc = _SRGB_PROFILE_BYTES or raw_icc
             orig_width, orig_height = transposed.size
 
             if (
@@ -195,21 +284,12 @@ def _sanitize_core(
 
             if target_format == "JPEG":
                 rgb_img = _flatten_onto_white_rgb(transposed)
-                use_chroma_444 = quality >= 90
-                clean_bytes = _encode_jpeg(
+                clean_bytes = _encode_high_sharpness_jpeg(
                     rgb_img,
-                    quality=quality,
-                    chroma_444=use_chroma_444,
+                    target_quality=quality,
+                    apply_size_cap=opt.enabled,
+                    icc_profile=out_icc,
                 )
-                # Evita inflar el peso si el archivo de entrada ya pesaba menos que el JPEG de alta calidad
-                if opt.enabled and len(clean_bytes) > len(raw_bytes) and (use_chroma_444 or quality > 84):
-                    alt_bytes = _encode_jpeg(
-                        rgb_img,
-                        quality=min(quality, 84),
-                        chroma_444=False,
-                    )
-                    if len(alt_bytes) < len(clean_bytes):
-                        clean_bytes = alt_bytes
                 mime_type, ext = "image/jpeg", "jpg"
 
             elif target_format == "WEBP":
@@ -219,7 +299,10 @@ def _sanitize_core(
                     if _has_transparency(transposed)
                     else transposed.convert("RGB")
                 )
-                clean_img.save(output, format="WEBP", quality=quality, method=4)
+                webp_kwargs: dict = {"format": "WEBP", "quality": quality, "method": 4}
+                if out_icc:
+                    webp_kwargs["icc_profile"] = out_icc
+                clean_img.save(output, **webp_kwargs)
                 clean_bytes = output.getvalue()
                 mime_type, ext = "image/webp", "webp"
 

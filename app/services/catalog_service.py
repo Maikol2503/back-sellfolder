@@ -1046,11 +1046,10 @@ class CatalogService:
 
         if folder.is_taken:
             is_holder = folder.taken_by_user_id == ctx.user.id
-            is_manager = ctx.has_scope("team:manage")
-            if not is_holder and not is_manager:
+            if not is_holder and not ctx.membership.is_owner:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Solo la persona que apartó esta carpeta (o el propietario) puede liberarla.",
+                    detail="Solo la persona que apartó esta carpeta o el propietario puede liberarla.",
                 )
 
         folder.is_taken = False

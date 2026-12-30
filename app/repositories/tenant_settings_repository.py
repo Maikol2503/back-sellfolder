@@ -22,8 +22,8 @@ class TenantSettingsRepository:
         created = TenantSettings(
             tenant_id=tenant_id,
             image_optimization_enabled=True,
-            image_max_dimension_px=1080,
-            image_quality=76,
+            image_max_dimension_px=1600,
+            image_quality=88,
             image_output_format="jpeg",
         )
         self.db.add(created)

@@ -583,6 +583,16 @@ class PhotoService:
                 detail="Carpeta no encontrada en este espacio.",
             )
 
+        if (
+            folder.is_taken
+            and folder.taken_by_user_id != ctx.user.id
+            and not ctx.membership.is_owner
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Esta carpeta está apartada por otra persona. Solo quien la apartó o el propietario puede descargar sus fotos.",
+            )
+
         active_photos = self.photos.list_active_for_folder(ctx.tenant.id, folder.id)
         if not active_photos:
             raise HTTPException(

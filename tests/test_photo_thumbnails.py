@@ -95,11 +95,11 @@ def test_upload_generates_webp_thumb_variant_and_empty_trash_deletes_both(
         assert max(thumb_img.size) <= 400
         assert thumb_img.size == (300, 400)
 
-    # Variante 'full' sigue devolviendo la foto optimizada completa
+    # Variante 'full' sigue devolviendo la foto optimizada completa (sin reescalar si ya es <= 1600px)
     full_res = client.get(f"/api/photos/{photo['id']}/file?variant=full", headers=hdr_a)
     assert full_res.status_code == 200
     with Image.open(io.BytesIO(full_res.content)) as full_img:
-        assert max(full_img.size) == 1080
+        assert max(full_img.size) == 1600
 
     # Anti-IDOR: otra tienda no puede acceder a ninguna variante ni a /url
     assert client.get(f"/api/photos/{photo['id']}/file?variant=thumb", headers=hdr_b).status_code == 404
