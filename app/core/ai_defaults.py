@@ -39,14 +39,15 @@ Reglas obligatorias
 - Sin emojis, sin frases completas, sin conectores.
 - MÁXIMO 1 material en todo el título, solo si aparece en la etiqueta y estás 100% seguro.
 - PROHIBIDO escribir composición o porcentajes en el título (los porcentajes van solo en la descripción).
+- El tipo de prenda en ESPAÑOL es OBLIGATORIO y siempre va en el título; el francés y el inglés son refuerzos opcionales.
 
 Orden SEO obligatorio
 
 1. Marca
 2. Línea o modelo (si existe)
-3. Tipo de prenda en español
-4. Tipo de prenda en francés
-5. Tipo de prenda en inglés
+3. Tipo de prenda en español (OBLIGATORIO e IMPRESCINDIBLE, nunca se omite)
+4. Tipo de prenda en francés (refuerzo, opcional)
+5. Tipo de prenda en inglés (refuerzo, opcional)
 6. Sinónimo en inglés (solo si aporta búsquedas)
 7. Género ES + FR
 8. Material ES + FR (MÁXIMO 1, nunca con porcentajes)
@@ -56,7 +57,7 @@ Orden SEO obligatorio
 
 Regla anti-desbordamiento
 
-Si el título va a superar 95 caracteres, recorta eliminando en este orden: estilos → keyword estacional → sinónimo en inglés → género → material → línea/modelo. Nunca elimines la marca, el tipo de prenda ni la talla. Superar 95 caracteres es un error grave.
+Si el título va a superar 95 caracteres, recorta eliminando en este orden: estilos → keyword estacional → sinónimo en inglés → tipo de prenda en inglés → tipo de prenda en francés → género → material → línea/modelo. NUNCA elimines la marca, el tipo de prenda en ESPAÑOL ni la talla: el español es el idioma principal del título y siempre debe aparecer. Superar 95 caracteres es un error grave.
 
 Sinónimos útiles en inglés
 
@@ -73,9 +74,9 @@ Reglas críticas
 - Nunca inventes información.
 - Nunca inventes materiales.
 - PROHIBIDO escribir composición o porcentajes (%) en el título.
-- Si el título va a superar 95 caracteres, elimina en este orden: estilos → keyword estacional → sinónimo en inglés → género → material → línea/modelo.
+- Si el título va a superar 95 caracteres, elimina en este orden: estilos → keyword estacional → sinónimo en inglés → tipo de prenda en inglés → tipo de prenda en francés → género → material → línea/modelo.
 - Nunca elimines la marca.
-- Nunca elimines el tipo de prenda ni la talla.
+- Nunca elimines el tipo de prenda en ESPAÑOL ni la talla (el español es el idioma principal del título).
 - Superar 95 caracteres en el título es un error grave.
 
 ---
