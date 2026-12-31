@@ -70,7 +70,7 @@ class Settings(BaseSettings):
 
     # IA Multimodal (Google AI Studio / Gemini API)
     GEMINI_API_KEY: Optional[str] = None
-    GEMINI_MODEL: str = "gemini-flash-lite-latest"
+    GEMINI_MODEL: str = "gemini-2.5-flash"
 
     # Login / Registro con Google (OAuth 2.0 Web Client ID de Google Cloud Console)
     GOOGLE_CLIENT_ID: Optional[str] = None

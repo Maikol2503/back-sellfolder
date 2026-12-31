@@ -29,14 +29,14 @@ from app.services.storage_service import (
 
 logger = logging.getLogger("sellfolder.ai")
 
-# Límites optimizados para leer todas las fotos de la carpeta (hasta 20) en collages ligeros
+# Límites optimizados para leer todas las fotos de la carpeta (hasta 20) en collages de 4 fotos a resolución real
 MAX_AI_PHOTOS_PER_REQUEST = 20
-COLLAGE_PHOTOS_PER_SHEET = 6
-SINGLE_PHOTO_MAX_PX = 768       # Encaja en 1 solo tile de visión (~60-85 KB) con nitidez para etiquetas
-COLLAGE_CELL_WIDTH_PX = 420     # 3x2 = 1290x1075 px (~120-175 KB total por collage de 6 fotos)
-COLLAGE_CELL_HEIGHT_PX = 525
-COLLAGE_GAP_PX = 8
-JPEG_AI_QUALITY = 78
+COLLAGE_PHOTOS_PER_SHEET = 4
+SINGLE_PHOTO_MAX_PX = 1600      # Conserva resolución real de subida (hasta 1600 px) para leer etiquetas con nitidez
+COLLAGE_MAX_CELL_PX = 1600      # Tope por casilla: fotos ya comprimidas (<=1600 px) entran 1:1 sin pérdida
+COLLAGE_GAP_PX = 12
+JPEG_AI_QUALITY = 86
+JPEG_AI_SUBSAMPLING = 0         # 4:4:4 para mantener máxima nitidez en textos pequeños de etiquetas
 
 _IGNORED_PLACEHOLDERS = {
     "",
@@ -63,7 +63,7 @@ _SIZE_RE = re.compile(r"(?:𝗧𝗮𝗹𝗹𝗮|Talla)\s*:\s*(.+)", re.IGNORECAS
 
 # Cliente HTTP persistente (reutiliza conexión TLS para ahorrar latencia) con retries=0 ESTRICTO
 _GEMINI_HTTP_CLIENT = httpx.Client(
-    timeout=httpx.Timeout(connect=6.0, read=20.0, write=10.0, pool=6.0),
+    timeout=httpx.Timeout(connect=6.0, read=35.0, write=20.0, pool=6.0),
     transport=httpx.HTTPTransport(retries=0),
 )
 
@@ -84,8 +84,8 @@ def _to_clean_rgb(img: Image.Image) -> Image.Image:
 
 def _reduce_single_photo_for_ai(raw_bytes: bytes) -> tuple[bytes, str]:
     """
-    Paso 1 (siempre activo): reduce cualquier foto individual a máx 768 px JPEG ligero (~60-85 KB)
-    en memoria, sin importar cuánto pesaba antes, para que la subida y visión sean instantáneas.
+    Mantiene la resolución real de la foto (hasta 1600 px) con Lanczos y JPEG 4:4:4
+    para que las etiquetas de marca, talla y composición sean completamente legibles.
     """
     with Image.open(io.BytesIO(raw_bytes)) as img:
         rgb = _to_clean_rgb(img)
@@ -94,22 +94,31 @@ def _reduce_single_photo_for_ai(raw_bytes: bytes) -> tuple[bytes, str]:
         if longest > SINGLE_PHOTO_MAX_PX:
             scale = SINGLE_PHOTO_MAX_PX / float(longest)
             new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
-            rgb = rgb.resize(new_size, Image.Resampling.BILINEAR)
+            rgb = rgb.resize(new_size, Image.Resampling.LANCZOS)
 
         buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=JPEG_AI_QUALITY)
+        rgb.save(
+            buf,
+            format="JPEG",
+            quality=JPEG_AI_QUALITY,
+            subsampling=JPEG_AI_SUBSAMPLING,
+            optimize=True,
+        )
         return buf.getvalue(), "image/jpeg"
 
 
-def _decode_and_downscale_cell(raw_bytes: bytes) -> Image.Image:
-    """Decodifica y reduce de inmediato cada foto al tamaño de casilla del collage."""
+def _decode_and_fit_cell(raw_bytes: bytes) -> Image.Image:
+    """Decodifica cada foto conservando su resolución real (solo limita si supera 1600 px)."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
         rgb = _to_clean_rgb(img)
-        return ImageOps.contain(
-            rgb,
-            (COLLAGE_CELL_WIDTH_PX, COLLAGE_CELL_HEIGHT_PX),
-            Image.Resampling.BILINEAR,
-        )
+        w, h = rgb.size
+        if max(w, h) > COLLAGE_MAX_CELL_PX:
+            return ImageOps.contain(
+                rgb,
+                (COLLAGE_MAX_CELL_PX, COLLAGE_MAX_CELL_PX),
+                Image.Resampling.LANCZOS,
+            )
+        return rgb
 
 
 def _compose_collage_sheet(
@@ -117,47 +126,54 @@ def _compose_collage_sheet(
     start_index: int = 1,
 ) -> tuple[bytes, str]:
     """
-    Paso 2: une entre 2 y 6 fotos ya reducidas en un único collage JPEG ligero (~120-175 KB)
-    sin recortar bordes para conservar etiquetas y medidas.
+    Une entre 2 y 4 fotos en un collage 2x1 o 2x2 conservando su resolución real
+    sin recortar bordes y con JPEG 4:4:4 para máxima nitidez en etiquetas y medidas.
     """
     count = len(fitted_cells)
     if count <= 2:
         cols, rows = 2, 1
-    elif count <= 4:
-        cols, rows = 2, 2
     else:
-        cols, rows = 3, 2
+        cols, rows = 2, 2
 
-    canvas_w = cols * COLLAGE_CELL_WIDTH_PX + (cols + 1) * COLLAGE_GAP_PX
-    canvas_h = rows * COLLAGE_CELL_HEIGHT_PX + (rows + 1) * COLLAGE_GAP_PX
+    cell_w = max(img.width for img in fitted_cells)
+    cell_h = max(img.height for img in fitted_cells)
+
+    canvas_w = cols * cell_w + (cols + 1) * COLLAGE_GAP_PX
+    canvas_h = rows * cell_h + (rows + 1) * COLLAGE_GAP_PX
     canvas = Image.new("RGB", (canvas_w, canvas_h), (226, 232, 240))
     draw = ImageDraw.Draw(canvas)
 
     for idx, fitted in enumerate(fitted_cells):
         col = idx % cols
         row = idx // cols
-        cell_x = COLLAGE_GAP_PX + col * (COLLAGE_CELL_WIDTH_PX + COLLAGE_GAP_PX)
-        cell_y = COLLAGE_GAP_PX + row * (COLLAGE_CELL_HEIGHT_PX + COLLAGE_GAP_PX)
+        cell_x = COLLAGE_GAP_PX + col * (cell_w + COLLAGE_GAP_PX)
+        cell_y = COLLAGE_GAP_PX + row * (cell_h + COLLAGE_GAP_PX)
 
         draw.rectangle(
-            [cell_x, cell_y, cell_x + COLLAGE_CELL_WIDTH_PX - 1, cell_y + COLLAGE_CELL_HEIGHT_PX - 1],
+            [cell_x, cell_y, cell_x + cell_w - 1, cell_y + cell_h - 1],
             fill=(255, 255, 255),
         )
 
-        paste_x = cell_x + (COLLAGE_CELL_WIDTH_PX - fitted.width) // 2
-        paste_y = cell_y + (COLLAGE_CELL_HEIGHT_PX - fitted.height) // 2
+        paste_x = cell_x + (cell_w - fitted.width) // 2
+        paste_y = cell_y + (cell_h - fitted.height) // 2
         canvas.paste(fitted, (paste_x, paste_y))
 
         label = str(start_index + idx)
-        pill_w = 18 if len(label) == 1 else 24
+        pill_w = 24 if len(label) == 1 else 32
         draw.rectangle(
-            [cell_x + 5, cell_y + 5, cell_x + 5 + pill_w, cell_y + 22],
+            [cell_x + 8, cell_y + 8, cell_x + 8 + pill_w, cell_y + 30],
             fill=(15, 23, 42),
         )
-        draw.text((cell_x + 10, cell_y + 8), label, fill=(255, 255, 255))
+        draw.text((cell_x + 15, cell_y + 13), label, fill=(255, 255, 255))
 
     buf = io.BytesIO()
-    canvas.save(buf, format="JPEG", quality=JPEG_AI_QUALITY)
+    canvas.save(
+        buf,
+        format="JPEG",
+        quality=JPEG_AI_QUALITY,
+        subsampling=JPEG_AI_SUBSAMPLING,
+        optimize=True,
+    )
     return buf.getvalue(), "image/jpeg"
 
 
@@ -165,9 +181,9 @@ def build_ai_visual_payloads(
     raw_photos: list[tuple[bytes, str]],
 ) -> tuple[list[tuple[bytes, str]], bool]:
     """
-    Flujo rápido en memoria:
-    1) Reduce SIEMPRE el tamaño de las fotos.
-    2) Si hay 2 o más fotos, las agrupa en collage(s) de hasta 6 fotos.
+    Flujo en memoria orientado a nitidez de etiquetas:
+    1) Conserva la resolución real de cada foto (hasta 1600 px, sin pérdida).
+    2) Si hay 2 o más fotos, las agrupa en collage(s) de hasta 4 fotos (2x2).
     """
     if len(raw_photos) == 1:
         raw_bytes, mime = raw_photos[0]
@@ -180,7 +196,7 @@ def build_ai_visual_payloads(
     cells: list[Image.Image] = []
     for raw_bytes, _mime in raw_photos:
         try:
-            cells.append(_decode_and_downscale_cell(raw_bytes))
+            cells.append(_decode_and_fit_cell(raw_bytes))
         except Exception:
             continue
 
@@ -189,7 +205,13 @@ def build_ai_visual_payloads(
 
     if len(cells) == 1:
         buf = io.BytesIO()
-        cells[0].save(buf, format="JPEG", quality=JPEG_AI_QUALITY)
+        cells[0].save(
+            buf,
+            format="JPEG",
+            quality=JPEG_AI_QUALITY,
+            subsampling=JPEG_AI_SUBSAMPLING,
+            optimize=True,
+        )
         return [(buf.getvalue(), "image/jpeg")], False
 
     payloads: list[tuple[bytes, str]] = []
@@ -199,7 +221,13 @@ def build_ai_visual_payloads(
         chunk = cells[offset : offset + COLLAGE_PHOTOS_PER_SHEET]
         if len(chunk) == 1:
             buf = io.BytesIO()
-            chunk[0].save(buf, format="JPEG", quality=JPEG_AI_QUALITY)
+            chunk[0].save(
+                buf,
+                format="JPEG",
+                quality=JPEG_AI_QUALITY,
+                subsampling=JPEG_AI_SUBSAMPLING,
+                optimize=True,
+            )
             payloads.append((buf.getvalue(), "image/jpeg"))
         else:
             payloads.append(_compose_collage_sheet(chunk, start_index=offset + 1))
@@ -374,18 +402,20 @@ class AIService:
                 detail="La IA no está configurada todavía en el servidor (falta GEMINI_API_KEY).",
             )
 
-        model_name = (settings.GEMINI_MODEL or "gemini-flash-lite-latest").strip()
+        model_name = (settings.GEMINI_MODEL or "gemini-2.5-flash").strip()
         if model_name.startswith("models/"):
             model_name = model_name[len("models/") :]
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
         gen_config: dict[str, Any] = {
-            "temperature": 0.3,
+            "temperature": 0.1,
             "maxOutputTokens": 900,
         }
-        # Desactiva razonamiento pesado ("HIGH") en modelos Gemini 3+ para responder en ~1.5-3s
-        if any(tag in model_name for tag in ("gemini-3", "flash-latest", "flash-lite-latest")):
+        # Razonamiento ligero en Gemini 2.5 (thinkingBudget) y mínimo en Gemini 3+ (thinkingLevel)
+        if "gemini-2.5" in model_name:
+            gen_config["thinkingConfig"] = {"thinkingBudget": 512}
+        elif any(tag in model_name for tag in ("gemini-3", "flash-latest", "flash-lite-latest")):
             gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
         payload: dict[str, Any] = {
@@ -661,10 +691,14 @@ class AIService:
             )
 
         user_prompt += (
-            "\n\n⚠️ REGLA DE COMPOSICIÓN: Al indicar la composición o el tejido, solo añade "
-            "porcentajes (%) si puedes leer cada número con 100% de seguridad en la etiqueta. "
-            "Si no estás 100% seguro de los números, escribe únicamente el nombre de los materiales "
-            "sin números ni símbolo % (ej: 'Algodón y poliéster')."
+            "\n\n⚠️ REGLA DE LECTURA EXACTA DE ETIQUETAS (MARCA, TALLA Y COMPOSICIÓN): "
+            "Inspecciona con atención todas las fotos de etiquetas interiores y exteriores antes de responder. "
+            "Copia la MARCA y la TALLA exactamente como aparecen impresas en la etiqueta (si hay varias "
+            "equivalencias de talla, prioriza la talla EU / estándar visible sin confundirlas). "
+            "Al indicar la composición o el tejido, solo añade porcentajes (%) si puedes leer cada número "
+            "con 100% de seguridad en la etiqueta; si no estás 100% seguro de los números, escribe únicamente "
+            "el nombre de los materiales sin números ni símbolo % (ej: 'Algodón y poliéster'). "
+            "Nunca adivines ni inventes marca, talla o material si no se ven claramente."
         )
 
         if hints:

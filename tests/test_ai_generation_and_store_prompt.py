@@ -136,7 +136,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
 
     monkeypatch.setattr(ai_service, "_gemini_http_post", _fake_post_ok)
 
-    # 3. Grupo 1 (6 fotos): envía 1 ÚNICO collage ligero, thinkingLevel="MINIMAL", y NO guarda en BD
+    # 3. Grupo 1 (6 fotos): envía 2 collages de máx 4 fotos (4 + 2) a resolución real, y NO guarda en BD
     gen_res = client.post(f"/api/folders/{g1['id']}/generate-ai", headers=hdr_a)
     assert gen_res.status_code == 200
     assert len(captured_calls) == 1
@@ -144,7 +144,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
     sent_payload = captured_calls[0]["json"]
     assert sent_payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
     inline_images = [p for p in sent_payload["contents"][0]["parts"] if "inline_data" in p]
-    assert len(inline_images) == 1  # 6 fotos reducidas y unidas en 1 solo collage
+    assert len(inline_images) == 2  # 6 fotos agrupadas en 2 collages (4 + 2) sin aplastar resolución
 
     body = gen_res.json()
     assert body["title"].startswith("Nike Sportswear Sudadera Sweatshirt Hoodie")
@@ -220,7 +220,7 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
         if "inline_data" in p
     ][0]
     with Image.open(io.BytesIO(base64.b64decode(g2_b64))) as sent_img:
-        assert sent_img.size == (768, 768)  # Reducida de 2048x2048 -> 768x768
+        assert sent_img.size == (1600, 1600)  # Mantiene resolución real hasta 1600 px (2048 -> 1600)
 
     # 5. GARANTÍA ESTRICTA DE 1 SOLO INTENTO: si falla, hace 1 intento y corta de inmediato
     failed_attempts = 0
