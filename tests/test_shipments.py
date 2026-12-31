@@ -183,17 +183,17 @@ def test_end_to_end_catalog_and_external_sales_to_fulfillment_queue(client: Test
     ).json()
     assert client.get("/api/products", headers=hdr_a).json()["total"] == 1
 
-    # 3. Empaquetador consulta la cola FIFO
+    # 3. Empaquetador consulta la cola (más recientes primero)
     queue_res = client.get("/api/shipments?status=pending_pack", headers=hdr_packer)
     assert queue_res.status_code == 200
     queue = queue_res.json()
     assert queue["total"] == 2
     assert queue["counts_by_status"]["pending_pack"] == 2
-    # Orden FIFO: primero VNT-501, luego EXT-502
-    assert [i["sale_code"] for i in queue["items"]] == ["VNT-501", "EXT-502"]
+    # Orden más reciente primero (DESC): primero EXT-502, luego VNT-501
+    assert [i["sale_code"] for i in queue["items"]] == ["EXT-502", "VNT-501"]
 
-    ship_cat = queue["items"][0]
-    ship_ext = queue["items"][1]
+    ship_ext = queue["items"][0]
+    ship_cat = queue["items"][1]
     assert ship_cat["product_cover_photo_id"] == cover_photo_id
     assert ship_ext["product_cover_photo_id"] is None
     assert len(ship_ext["attachments"]) == 1

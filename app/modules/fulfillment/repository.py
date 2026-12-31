@@ -134,18 +134,18 @@ class ShipmentRepository:
                     Shipment.id,
                     cursor_ts,
                     cursor_id,
-                    direction="asc",
+                    direction="desc",
                     naive_ts=(dialect == "sqlite"),
                 )
             )
 
-        # Cola FIFO aprovechando ix_shipments_tenant_status_created_at
+        # Más recientes primero (DESC)
         stmt = (
             select(Shipment)
             .join(Sale, Shipment.sale_id == Sale.id)
             .where(*page_conds)
             .options(*self._base_options())
-            .order_by(Shipment.created_at.asc(), Shipment.id.asc())
+            .order_by(Shipment.created_at.desc(), Shipment.id.desc())
             .limit(limit + 1)
         )
         if not cursor and offset > 0:
