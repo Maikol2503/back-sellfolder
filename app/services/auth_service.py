@@ -51,6 +51,7 @@ from app.schemas.auth import (
     RegisterVerifyCodeResponse,
     TenantRead,
     TokenPairRead,
+    UpdateProfileRequest,
     UserRead,
 )
 from app.services.email_service import send_registration_verification_email
@@ -861,6 +862,31 @@ class AuthService:
             permissions=self._build_permissions_read(ctx.membership),
             available_stores=self._list_store_summaries(ctx.user.id),
         )
+
+    def update_profile(
+        self,
+        ctx: AuthContext,
+        payload: UpdateProfileRequest,
+        ip_address: Optional[str] = None,
+    ) -> MeResponse:
+        previous_name = ctx.user.full_name
+        ctx.user.full_name = payload.full_name
+        if previous_name != payload.full_name:
+            self.audit.log(
+                action="USER_PROFILE_UPDATED",
+                tenant_id=ctx.tenant.id,
+                user_id=ctx.user.id,
+                entity_type="user",
+                entity_id=ctx.user.id,
+                details={
+                    "previous_full_name": previous_name,
+                    "full_name": payload.full_name,
+                },
+                ip_address=ip_address,
+            )
+        self.db.commit()
+        self.db.refresh(ctx.user)
+        return self.get_me(ctx)
 
     def authenticate_with_google(
         self,

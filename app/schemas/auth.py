@@ -208,6 +208,18 @@ class MeResponse(BaseModel):
     available_stores: list[MembershipSummaryRead]
 
 
+class UpdateProfileRequest(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=120)
+
+    @field_validator("full_name")
+    @classmethod
+    def clean_full_name(cls, v: str) -> str:
+        cleaned = " ".join(v.strip().split())
+        if len(cleaned) < 2:
+            raise ValueError("El nombre de usuario debe tener al menos 2 caracteres.")
+        return cleaned
+
+
 class GoogleOAuthConfigResponse(BaseModel):
     enabled: bool
     client_id: Optional[str] = None

@@ -26,6 +26,7 @@ from app.schemas.auth import (
     RegisterVerifyCodeRequest,
     RegisterVerifyCodeResponse,
     SwitchTenantRequest,
+    UpdateProfileRequest,
 )
 from app.services.auth_service import AuthService
 
@@ -266,3 +267,18 @@ def get_me(
 ) -> MeResponse:
     """Devuelve el perfil del usuario, espacio activo y permisos tipo check."""
     return AuthService(db).get_me(ctx)
+
+
+@router.patch("/me", response_model=MeResponse)
+def update_me(
+    payload: UpdateProfileRequest,
+    request: Request,
+    ctx: AuthContext = Depends(get_current_context),
+    db: Session = Depends(get_db),
+) -> MeResponse:
+    """Actualiza el nombre del usuario autenticado."""
+    return AuthService(db).update_profile(
+        ctx=ctx,
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
