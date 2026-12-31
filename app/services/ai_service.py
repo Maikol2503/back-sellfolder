@@ -410,7 +410,7 @@ class AIService:
 
         gen_config: dict[str, Any] = {
             "temperature": 0.1,
-            "maxOutputTokens": 900,
+            "maxOutputTokens": 8000,
         }
         # Razonamiento ligero en Gemini 2.5 (thinkingBudget) y mínimo en Gemini 3+ (thinkingLevel)
         if "gemini-2.5" in model_name:
