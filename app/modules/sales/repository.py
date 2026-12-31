@@ -10,7 +10,7 @@ from app.core.pagination import (
     keyset_predicate,
 )
 from app.modules.fulfillment.models import Shipment
-from app.modules.sales.models import Sale, SaleAttachment
+from app.modules.sales.models import Sale, SaleAttachment, SaleItem
 
 
 class SaleRepository:
@@ -32,9 +32,16 @@ class SaleRepository:
         if not include_deleted:
             stmt = stmt.where(Sale.deleted_at.is_(None))
         if with_attachments:
-            stmt = stmt.options(selectinload(Sale.attachments), selectinload(Sale.shipment))
+            stmt = stmt.options(
+                selectinload(Sale.attachments),
+                selectinload(Sale.items),
+                selectinload(Sale.shipment),
+            )
         else:
-            stmt = stmt.options(selectinload(Sale.shipment))
+            stmt = stmt.options(
+                selectinload(Sale.items),
+                selectinload(Sale.shipment),
+            )
         return self.db.scalar(stmt)
 
     def get_active_by_product_id(
@@ -49,7 +56,10 @@ class SaleRepository:
             .outerjoin(Shipment, Shipment.sale_id == Sale.id)
             .where(
                 Sale.tenant_id == tenant_id,
-                Sale.product_id == product_id,
+                or_(
+                    Sale.product_id == product_id,
+                    Sale.items.any(SaleItem.product_id == product_id),
+                ),
                 Sale.status != "cancelled",
                 Sale.deleted_at.is_(None),
                 or_(
@@ -131,6 +141,12 @@ class SaleRepository:
                     Sale.product_title_snapshot.ilike(like_q),
                     Sale.marketplace_name_snapshot.ilike(like_q),
                     Sale.seller_name_snapshot.ilike(like_q),
+                    Sale.items.any(
+                        or_(
+                            SaleItem.product_code_snapshot.ilike(like_q),
+                            SaleItem.product_title_snapshot.ilike(like_q),
+                        )
+                    ),
                 )
             )
 
@@ -158,7 +174,11 @@ class SaleRepository:
             stmt = stmt.join(Shipment, Shipment.sale_id == Sale.id)
         stmt = (
             stmt.where(*page_conds)
-            .options(selectinload(Sale.attachments), selectinload(Sale.shipment))
+            .options(
+                selectinload(Sale.attachments),
+                selectinload(Sale.items),
+                selectinload(Sale.shipment),
+            )
             .order_by(Sale.sold_at.desc(), Sale.id.desc())
             .limit(limit + 1)
         )

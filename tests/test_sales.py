@@ -735,3 +735,107 @@ def test_post_shipping_lifecycle_states_and_return_restore(client: TestClient) -
     only_comp = client.get("/api/sales?shipment_status=completed", headers=hdr).json()
     assert only_comp["total"] == 1
     assert only_comp["items"][0]["id"] == sale3["id"]
+
+
+def test_bundle_sales_split_and_individual_pricing_and_migration(client: TestClient) -> None:
+    owner = _register_owner(client, "bundles@example.com", "Tienda Lotes")
+    hdr = _auth_header(owner["tokens"]["access_token"])
+
+    # Crear 3 productos en catálogo
+    p1 = client.post("/api/products", headers=hdr, json={"name": "Chaqueta Azul", "code": "LOT-1"}).json()
+    p2 = client.post("/api/products", headers=hdr, json={"name": "Pantalón Beige", "code": "LOT-2"}).json()
+    p3 = client.post("/api/products", headers=hdr, json={"name": "Camiseta Blanca", "code": "LOT-3"}).json()
+
+    # 1. Crear lote de 3 prendas en modo DIVIDIR (25.00 / 3 -> 8.34, 8.33, 8.33)
+    bundle_split = client.post(
+        "/api/sales",
+        headers=hdr,
+        json={
+            "price_mode": "split",
+            "sale_price": "25.00",
+            "shipping_label_url": "https://labels.example.com/lote1.pdf",
+            "items": [
+                {"sku": "LOT-1"},
+                {"sku": "LOT-2"},
+                {"sku": "LOT-3"},
+            ],
+        },
+    )
+    assert bundle_split.status_code == 201, bundle_split.text
+    b1 = bundle_split.json()
+    assert b1["is_bundle"] is True
+    assert b1["sale_price"] == "25.00"
+    assert len(b1["items"]) == 3
+    assert [it["unit_price"] for it in b1["items"]] == ["8.34", "8.33", "8.33"]
+    assert [it["product_code_snapshot"] for it in b1["items"]] == ["LOT-1", "LOT-2", "LOT-3"]
+
+    # Los 3 productos quedaron en estado sold
+    for pid in (p1["id"], p2["id"], p3["id"]):
+        assert client.get(f"/api/products/{pid}", headers=hdr).json()["status"] == "sold"
+
+    # Buscar por el 3er SKU encuentra tanto la venta como el envío
+    search_sales = client.get("/api/sales?q=LOT-3", headers=hdr).json()
+    assert search_sales["total"] == 1
+    assert search_sales["items"][0]["id"] == b1["id"]
+
+    queue = client.get("/api/shipments?status=pending_pack", headers=hdr).json()
+    assert queue["total"] == 1
+    assert queue["items"][0]["is_bundle"] is True
+    assert len(queue["items"][0]["items"]) == 3
+
+    # Intentar vender de nuevo el producto 2 del lote activo -> 409
+    dup = client.post("/api/sales", headers=hdr, json={"sku": "LOT-2", "sale_price": "10.00"})
+    assert dup.status_code == 409
+
+    # Cancelar el lote restaurando disponibilidad -> los 3 productos vuelven a available
+    cancelled = client.patch(
+        f"/api/sales/{b1['id']}",
+        headers=hdr,
+        json={"status": "cancelled", "restore_product_available": True},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    for pid in (p1["id"], p2["id"], p3["id"]):
+        assert client.get(f"/api/products/{pid}", headers=hdr).json()["status"] == "available"
+
+    # 2. Crear lote de 2 prendas en modo INDIVIDUAL (15.00 + 9.50 -> total 24.50)
+    bundle_ind = client.post(
+        "/api/sales",
+        headers=hdr,
+        json={
+            "price_mode": "individual",
+            "items": [
+                {"sku": "LOT-1", "unit_price": "15.00"},
+                {"sku": "LOT-2", "unit_price": "9.50"},
+            ],
+        },
+    )
+    assert bundle_ind.status_code == 201, bundle_ind.text
+    b2 = bundle_ind.json()
+    assert b2["is_bundle"] is True
+    assert b2["sale_price"] == "24.50"
+    assert [it["unit_price"] for it in b2["items"]] == ["15.00", "9.50"]
+
+    # Verificación idempotente de migración Alembic d9a4c1e8b205
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "d9a4c1e8b205_create_sale_items_table.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_sale_items", mig_path)
+    assert spec and spec.loader
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    engine = sa.create_engine("sqlite:///:memory:", future=True)
+    with engine.begin() as conn:
+        for tbl in ("tenants", "sales", "products", "folders"):
+            conn.execute(sa.text(f"CREATE TABLE {tbl} (id VARCHAR(36) PRIMARY KEY)"))
+        ctx_op = MigrationContext.configure(conn)
+        with Operations.context(ctx_op):
+            mig.upgrade()
+            mig.upgrade()  # idempotente
+        assert "sale_items" in sa.inspect(conn).get_table_names()
+        with Operations.context(ctx_op):
+            mig.downgrade()
+        assert "sale_items" not in sa.inspect(conn).get_table_names()

@@ -18,7 +18,7 @@ from app.modules.audit.repository import AuditRepository
 from app.modules.sales.masters_repository import TenantCarrierRepository
 from app.modules.fulfillment.repository import ShipmentRepository
 from app.repositories.tenant_repository import TenantRepository
-from app.modules.sales.schemas import SaleAttachmentRead
+from app.modules.sales.schemas import SaleAttachmentRead, SaleItemRead
 from app.modules.fulfillment.schemas import (
     ShipmentListResponse,
     ShipmentQueueItemRead,
@@ -37,27 +37,29 @@ class ShipmentService:
         self.tenants = TenantRepository(db)
         self.audit = AuditRepository(db)
 
-    def _resolve_cover_photo_map(
+    def _resolve_cover_photo_maps(
         self,
         tenant_id: str,
         rows: list[Shipment],
-    ) -> dict[str, Optional[str]]:
-        """Obtiene la portada (photo_id) por producto/carpeta en lote para ventas < 90 días."""
+    ) -> tuple[dict[str, Optional[str]], dict[str, Optional[str]]]:
+        """Obtiene portadas (photo_id) por producto/carpeta en lote para envíos y sus líneas de lote (< 90 días)."""
         now = datetime.now(timezone.utc)
         eligible_rows = [
             r
             for r in rows
-            if r.sale is not None
-            and r.sale.product_id is not None
-            and not is_sale_photo_expired(r.sale.sold_at, now=now)
+            if r.sale is not None and not is_sale_photo_expired(r.sale.sold_at, now=now)
         ]
-        product_ids = {
-            r.sale.product_id
-            for r in eligible_rows
-            if r.sale is not None and r.sale.product_id is not None
-        }
+        product_ids: set[str] = set()
+        for r in eligible_rows:
+            if r.sale is None:
+                continue
+            if r.sale.product_id is not None:
+                product_ids.add(r.sale.product_id)
+            for it in (r.sale.items or []):
+                if it.product_id is not None:
+                    product_ids.add(it.product_id)
         if not product_ids:
-            return {}
+            return {}, {}
 
         stmt = (
             select(Photo.id, Photo.product_id, Photo.folder_id)
@@ -79,20 +81,36 @@ class ShipmentService:
             if pid not in product_cover:
                 product_cover[pid] = photo_id
 
-        result: dict[str, Optional[str]] = {}
+        shipment_result: dict[str, Optional[str]] = {}
+        item_result: dict[str, Optional[str]] = {}
         for r in eligible_rows:
-            if r.sale is None or r.sale.product_id is None:
+            if r.sale is None:
                 continue
-            if r.sale.folder_id and r.sale.folder_id in folder_cover:
-                result[r.id] = folder_cover[r.sale.folder_id]
+            for it in (r.sale.items or []):
+                if it.product_id is None:
+                    continue
+                if it.folder_id and it.folder_id in folder_cover:
+                    item_result[it.id] = folder_cover[it.folder_id]
+                else:
+                    item_result[it.id] = product_cover.get(it.product_id)
+
+            if r.sale.product_id is not None:
+                if r.sale.folder_id and r.sale.folder_id in folder_cover:
+                    shipment_result[r.id] = folder_cover[r.sale.folder_id]
+                else:
+                    shipment_result[r.id] = product_cover.get(r.sale.product_id)
             else:
-                result[r.id] = product_cover.get(r.sale.product_id)
-        return result
+                for it in (r.sale.items or []):
+                    if it.id in item_result and item_result[it.id]:
+                        shipment_result[r.id] = item_result[it.id]
+                        break
+        return shipment_result, item_result
 
     @staticmethod
     def _to_queue_item(
         row: Shipment,
         cover_photo_id: Optional[str] = None,
+        item_cover_map: Optional[dict[str, Optional[str]]] = None,
     ) -> ShipmentQueueItemRead:
         sale = row.sale
         assert sale is not None
@@ -103,6 +121,21 @@ class ShipmentService:
         )
         attachments = [
             SaleAttachmentRead.model_validate(a) for a in (sale.attachments or [])
+        ]
+        icm = item_cover_map or {}
+        items_read = [
+            SaleItemRead(
+                id=it.id,
+                sale_id=it.sale_id,
+                product_id=it.product_id,
+                folder_id=it.folder_id,
+                product_code_snapshot=it.product_code_snapshot,
+                product_title_snapshot=it.product_title_snapshot,
+                unit_price=it.unit_price,
+                position=it.position,
+                cover_photo_id=icm.get(it.id),
+            )
+            for it in (sale.items or [])
         ]
         return ShipmentQueueItemRead(
             id=row.id,
@@ -139,6 +172,8 @@ class ShipmentService:
             shipping_label_url=sale.shipping_label_url,
             sale_notes=sale.notes,
             product_cover_photo_id=cover_photo_id,
+            is_bundle=len(items_read) > 1,
+            items=items_read,
             attachments=attachments,
         )
 
@@ -166,10 +201,17 @@ class ShipmentService:
             offset=offset,
             cursor=cursor,
         )
-        cover_map = self._resolve_cover_photo_map(ctx.tenant.id, rows)
+        cover_map, item_cover_map = self._resolve_cover_photo_maps(ctx.tenant.id, rows)
         counts = self.shipments.counts_by_status(ctx.tenant.id)
         return ShipmentListResponse(
-            items=[self._to_queue_item(r, cover_map.get(r.id)) for r in rows],
+            items=[
+                self._to_queue_item(
+                    r,
+                    cover_photo_id=cover_map.get(r.id),
+                    item_cover_map=item_cover_map,
+                )
+                for r in rows
+            ],
             total=total,
             counts_by_status=counts,
             limit=limit,
@@ -185,8 +227,12 @@ class ShipmentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Envío no encontrado en este espacio.",
             )
-        cover_map = self._resolve_cover_photo_map(ctx.tenant.id, [row])
-        return self._to_queue_item(row, cover_map.get(row.id))
+        cover_map, item_cover_map = self._resolve_cover_photo_maps(ctx.tenant.id, [row])
+        return self._to_queue_item(
+            row,
+            cover_photo_id=cover_map.get(row.id),
+            item_cover_map=item_cover_map,
+        )
 
     def update_shipment(
         self,
@@ -377,8 +423,12 @@ class ShipmentService:
 
         refreshed = self.shipments.get_by_id(ctx.tenant.id, row.id)
         assert refreshed is not None
-        cover_map = self._resolve_cover_photo_map(ctx.tenant.id, [refreshed])
-        return self._to_queue_item(refreshed, cover_map.get(refreshed.id))
+        cover_map, item_cover_map = self._resolve_cover_photo_maps(ctx.tenant.id, [refreshed])
+        return self._to_queue_item(
+            refreshed,
+            cover_photo_id=cover_map.get(refreshed.id),
+            item_cover_map=item_cover_map,
+        )
 
     def mark_label_printed(
         self,
@@ -414,8 +464,12 @@ class ShipmentService:
 
         refreshed = self.shipments.get_by_id(ctx.tenant.id, row.id)
         assert refreshed is not None
-        cover_map = self._resolve_cover_photo_map(ctx.tenant.id, [refreshed])
-        return self._to_queue_item(refreshed, cover_map.get(refreshed.id))
+        cover_map, item_cover_map = self._resolve_cover_photo_maps(ctx.tenant.id, [refreshed])
+        return self._to_queue_item(
+            refreshed,
+            cover_photo_id=cover_map.get(refreshed.id),
+            item_cover_map=item_cover_map,
+        )
 
     @staticmethod
     def _validate_public_https_url(raw_url: str) -> str:

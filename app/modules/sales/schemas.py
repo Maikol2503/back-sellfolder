@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SaleStatus = Literal["confirmed", "cancelled"]
 SaleAttachmentKind = Literal["shipping_label", "item_reference", "package_evidence"]
+SalePriceMode = Literal["split", "individual"]
 ShipmentStatus = Literal[
     "awaiting_label",
     "pending_pack",
@@ -50,6 +51,55 @@ def _clean_optional_text(value: Optional[str], max_len: Optional[int] = None) ->
     return cleaned
 
 
+class SaleItemInput(BaseModel):
+    sku: Optional[str] = Field(default=None, max_length=64)
+    product_id: Optional[str] = None
+    folder_id: Optional[str] = None
+    product_code_snapshot: Optional[str] = Field(default=None, max_length=64)
+    product_title_snapshot: Optional[str] = Field(default=None, max_length=200)
+    unit_price: Optional[Decimal] = Field(
+        default=None, ge=Decimal("0.00"), le=Decimal("99999999.99")
+    )
+
+    @field_validator("unit_price", mode="before")
+    @classmethod
+    def coerce_unit_price(cls, v):
+        if v is None:
+            return None
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    @field_validator("sku")
+    @classmethod
+    def clean_sku(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_optional_text(v, max_len=64)
+
+    @field_validator("product_code_snapshot")
+    @classmethod
+    def clean_code_snap(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_optional_text(v, max_len=64)
+
+    @field_validator("product_title_snapshot")
+    @classmethod
+    def clean_title_snap(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_optional_text(v, max_len=200)
+
+
+class SaleItemRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    sale_id: str
+    product_id: Optional[str] = None
+    folder_id: Optional[str] = None
+    product_code_snapshot: Optional[str] = None
+    product_title_snapshot: Optional[str] = None
+    unit_price: Decimal
+    position: int = 0
+    cover_photo_id: Optional[str] = None
+
+
 class SaleCreate(BaseModel):
     sale_code: Optional[str] = Field(default=None, max_length=80)
     sku: Optional[str] = Field(default=None, max_length=64)
@@ -58,6 +108,8 @@ class SaleCreate(BaseModel):
     folder_id: Optional[str] = None
     product_code_snapshot: Optional[str] = Field(default=None, max_length=64)
     product_title_snapshot: Optional[str] = Field(default=None, max_length=200)
+    items: Optional[list[SaleItemInput]] = Field(default=None, max_length=50)
+    price_mode: Optional[SalePriceMode] = None
     marketplace_id: Optional[str] = None
     marketplace_name: Optional[str] = Field(default=None, max_length=80)
     seller_user_id: Optional[str] = None
@@ -132,6 +184,8 @@ class SaleUpdate(BaseModel):
     sale_code: Optional[str] = Field(default=None, min_length=1, max_length=80)
     product_code_snapshot: Optional[str] = Field(default=None, max_length=64)
     product_title_snapshot: Optional[str] = Field(default=None, max_length=200)
+    items: Optional[list[SaleItemInput]] = Field(default=None, max_length=50)
+    price_mode: Optional[SalePriceMode] = None
     marketplace_id: Optional[str] = None
     marketplace_name: Optional[str] = Field(default=None, max_length=80)
     seller_user_id: Optional[str] = None
@@ -252,6 +306,8 @@ class SaleSummaryRead(BaseModel):
     shipment_id: Optional[str] = None
     shipment_status: Optional[str] = None
     product_cover_photo_id: Optional[str] = None
+    is_bundle: bool = False
+    items: list[SaleItemRead] = Field(default_factory=list)
     attachments_count: int = 0
     attachments: list[SaleAttachmentRead] = Field(default_factory=list)
     created_at: datetime

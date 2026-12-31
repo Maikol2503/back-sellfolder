@@ -15,7 +15,7 @@ from app.models.rbac import (
     TenantRolePermission,
 )
 from app.models.refresh_token import RefreshToken
-from app.models.sale import Sale, SaleAttachment
+from app.models.sale import Sale, SaleAttachment, SaleItem
 from app.models.shipment import Shipment
 from app.models.tenant import Tenant
 from app.models.tenant_invitation import TenantInvitation
@@ -40,6 +40,7 @@ __all__ = [
     "RefreshToken",
     "Sale",
     "SaleAttachment",
+    "SaleItem",
     "Shipment",
     "Tenant",
     "TenantCarrier",

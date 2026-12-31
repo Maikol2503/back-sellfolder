@@ -8,7 +8,7 @@ from app.core.pagination import (
     decode_keyset_cursor,
     keyset_predicate,
 )
-from app.modules.sales.models import Sale
+from app.modules.sales.models import Sale, SaleItem
 from app.modules.fulfillment.models import Shipment
 
 
@@ -20,6 +20,7 @@ class ShipmentRepository:
     def _base_options():
         return (
             joinedload(Shipment.sale).selectinload(Sale.attachments),
+            joinedload(Shipment.sale).selectinload(Sale.items),
             joinedload(Shipment.carrier),
             joinedload(Shipment.assigned_packer),
             joinedload(Shipment.packed_by),
@@ -121,6 +122,12 @@ class ShipmentRepository:
                     Sale.marketplace_name_snapshot.ilike(like_q),
                     Shipment.tracking_number.ilike(like_q),
                     Shipment.packer_notes.ilike(like_q),
+                    Sale.items.any(
+                        or_(
+                            SaleItem.product_code_snapshot.ilike(like_q),
+                            SaleItem.product_title_snapshot.ilike(like_q),
+                        )
+                    ),
                 )
             )
 

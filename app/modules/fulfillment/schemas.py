@@ -4,7 +4,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.modules.sales.schemas import SaleAttachmentRead, ShipmentStatus
+from app.modules.sales.schemas import SaleAttachmentRead, SaleItemRead, ShipmentStatus
 
 
 def _clean_optional(value: Optional[str], max_len: Optional[int] = None) -> Optional[str]:
@@ -73,6 +73,8 @@ class ShipmentQueueItemRead(BaseModel):
     shipping_label_url: Optional[str] = None
     sale_notes: Optional[str] = None
     product_cover_photo_id: Optional[str] = None
+    is_bundle: bool = False
+    items: list[SaleItemRead] = Field(default_factory=list)
     attachments: list[SaleAttachmentRead] = Field(default_factory=list)
 
 
