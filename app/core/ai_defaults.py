@@ -33,7 +33,7 @@ Entretiempo: transición, otoño, primavera, impermeable, automne.
 
 Reglas obligatorias
 
-- Solo palabras clave, TODO EN MINÚSCULAS (prohibidas las mayúsculas).
+- Solo palabras clave. SOLO la primera letra del título en mayúscula; todas las demás palabras en minúsculas (prohibidas las demás mayúsculas).
 - Separadas únicamente por espacios.
 - Sin signos de puntuación, sin números y sin el símbolo %.
 - Sin emojis, sin frases completas, sin conectores.
