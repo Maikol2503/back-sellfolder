@@ -4,16 +4,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.modules.sales.schemas import SaleAttachmentRead
-
-ShipmentStatus = Literal[
-    "awaiting_label",
-    "pending_pack",
-    "packed",
-    "shipped",
-    "issue",
-    "cancelled",
-]
+from app.modules.sales.schemas import SaleAttachmentRead, ShipmentStatus
 
 
 def _clean_optional(value: Optional[str], max_len: Optional[int] = None) -> Optional[str]:

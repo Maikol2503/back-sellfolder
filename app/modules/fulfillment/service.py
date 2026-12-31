@@ -255,6 +255,13 @@ class ShipmentService:
                 row.shipped_by_user_id = ctx.user.id
                 row.shipped_at = now
                 transitioned_shipped = True
+            elif payload.status in ("delivered", "completed", "returning", "returned", "not_collected", "lost"):
+                if row.packed_at is None:
+                    row.packed_by_user_id = ctx.user.id
+                    row.packed_at = now
+                if row.shipped_at is None:
+                    row.shipped_by_user_id = ctx.user.id
+                    row.shipped_at = now
             elif payload.status == "pending_pack":
                 row.packed_by_user_id = None
                 row.packed_at = None

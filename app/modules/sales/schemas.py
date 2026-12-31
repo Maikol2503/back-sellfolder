@@ -7,6 +7,20 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SaleStatus = Literal["confirmed", "cancelled"]
 SaleAttachmentKind = Literal["shipping_label", "item_reference", "package_evidence"]
+ShipmentStatus = Literal[
+    "awaiting_label",
+    "pending_pack",
+    "packed",
+    "shipped",
+    "delivered",
+    "completed",
+    "returning",
+    "returned",
+    "not_collected",
+    "lost",
+    "issue",
+    "cancelled",
+]
 
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
@@ -127,6 +141,7 @@ class SaleUpdate(BaseModel):
     shipping_label_url: Optional[str] = None
     notes: Optional[str] = None
     status: Optional[SaleStatus] = None
+    shipment_status: Optional[ShipmentStatus] = None
     restore_product_available: Optional[bool] = None
     is_exported_excel: Optional[bool] = None
 

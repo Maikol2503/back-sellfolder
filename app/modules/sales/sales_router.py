@@ -40,6 +40,7 @@ router = APIRouter(prefix="/sales", tags=["sales"])
 def list_sales(
     q: Optional[str] = Query(default=None, max_length=120),
     status_filter: Optional[SaleStatus] = Query(default=None, alias="status"),
+    shipment_status: Optional[str] = Query(default=None, max_length=200),
     marketplace_id: Optional[str] = Query(default=None),
     seller_user_id: Optional[str] = Query(default=None),
     is_external_product: Optional[bool] = Query(default=None),
@@ -60,6 +61,7 @@ def list_sales(
         ctx=ctx,
         q=q,
         status_filter=status_filter,
+        shipment_status=shipment_status,
         marketplace_id=marketplace_id,
         seller_user_id=seller_user_id,
         is_external_product=is_external_product,

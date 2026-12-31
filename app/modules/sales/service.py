@@ -60,6 +60,33 @@ from app.shared.storage.backend import (
 READ_CHUNK_SIZE = 256 * 1024
 PRESIGNED_URL_TTL_SECONDS = 360
 _PDF_MAGIC = b"%PDF-"
+_VALID_SHIPMENT_STATUSES = frozenset(
+    {
+        "awaiting_label",
+        "pending_pack",
+        "packed",
+        "shipped",
+        "delivered",
+        "completed",
+        "returning",
+        "returned",
+        "not_collected",
+        "lost",
+        "issue",
+        "cancelled",
+    }
+)
+_POST_SHIPPING_STATUSES = frozenset(
+    {
+        "shipped",
+        "delivered",
+        "completed",
+        "returning",
+        "returned",
+        "not_collected",
+        "lost",
+    }
+)
 
 
 class SaleService:
@@ -278,6 +305,7 @@ class SaleService:
         *,
         q: Optional[str] = None,
         status_filter: Optional[str] = None,
+        shipment_status: Optional[str] = None,
         marketplace_id: Optional[str] = None,
         seller_user_id: Optional[str] = None,
         is_external_product: Optional[bool] = None,
@@ -289,10 +317,23 @@ class SaleService:
         offset: int = 0,
         cursor: Optional[str] = None,
     ) -> SaleListResponse:
+        parsed_shipment_statuses: Optional[list[str]] = None
+        if shipment_status:
+            parts = [p.strip() for p in shipment_status.split(",") if p.strip()]
+            invalid = [p for p in parts if p not in _VALID_SHIPMENT_STATUSES]
+            if invalid:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Estado de envío no válido: {', '.join(invalid)}.",
+                )
+            if parts:
+                parsed_shipment_statuses = parts
+
         rows, total, has_more, next_cursor = self.sales.list_for_tenant(
             tenant_id=ctx.tenant.id,
             q=q,
             status_filter=status_filter,
+            shipment_statuses=parsed_shipment_statuses,
             marketplace_id=marketplace_id,
             seller_user_id=seller_user_id,
             is_external_product=is_external_product,
@@ -642,11 +683,57 @@ class SaleService:
         if "is_exported_excel" in fields_set and payload.is_exported_excel is not None:
             sale.is_exported_excel = payload.is_exported_excel
         cancelled_fulfillment = False
+        shipment_status_changed = False
+        prev_shipment_status = sale.shipment.status if sale.shipment is not None else None
+        if (
+            "shipment_status" in fields_set
+            and payload.shipment_status is not None
+            and sale.shipment is not None
+            and payload.shipment_status != sale.shipment.status
+        ):
+            now = datetime.now(timezone.utc)
+            next_sh_status = payload.shipment_status
+            sale.shipment.status = next_sh_status
+            shipment_status_changed = True
+            if next_sh_status == "packed":
+                if sale.shipment.packed_at is None:
+                    sale.shipment.packed_by_user_id = ctx.user.id
+                    sale.shipment.packed_at = now
+            elif next_sh_status in _POST_SHIPPING_STATUSES:
+                if sale.shipment.packed_at is None:
+                    sale.shipment.packed_by_user_id = ctx.user.id
+                    sale.shipment.packed_at = now
+                if sale.shipment.shipped_at is None:
+                    sale.shipment.shipped_by_user_id = ctx.user.id
+                    sale.shipment.shipped_at = now
+            elif next_sh_status == "pending_pack":
+                sale.shipment.packed_by_user_id = None
+                sale.shipment.packed_at = None
+                sale.shipment.shipped_by_user_id = None
+                sale.shipment.shipped_at = None
+
+            if next_sh_status == "cancelled" and sale.status != "cancelled":
+                sale.status = "cancelled"
+                cancelled_fulfillment = True
+            elif (
+                next_sh_status in ("returned", "not_collected")
+                and payload.restore_product_available is True
+            ):
+                self._restore_product_available(
+                    ctx=ctx,
+                    sale=sale,
+                    reason=f"sale_{next_sh_status}",
+                    ip_address=ip_address,
+                )
+
         if "status" in fields_set and payload.status is not None:
             previous_sale_status = sale.status
             sale.status = payload.status
             if sale.shipment is not None:
-                if payload.status == "cancelled" and sale.shipment.status != "shipped":
+                if (
+                    payload.status == "cancelled"
+                    and sale.shipment.status not in _POST_SHIPPING_STATUSES
+                ):
                     sale.shipment.status = "cancelled"
                     cancelled_fulfillment = True
                 elif payload.status == "confirmed" and sale.shipment.status == "cancelled":
@@ -675,9 +762,15 @@ class SaleService:
                 user_id=ctx.user.id,
                 entity_type="sale",
                 entity_id=sale.id,
+                changes=(
+                    [("shipment_status", prev_shipment_status, sale.shipment.status)]
+                    if shipment_status_changed and sale.shipment is not None
+                    else None
+                ),
                 details={
                     "sale_code": sale.sale_code,
                     "status": sale.status,
+                    "shipment_status": sale.shipment.status if sale.shipment is not None else None,
                     "sale_price": str(sale.sale_price),
                 },
                 ip_address=ip_address,
@@ -701,6 +794,13 @@ class SaleService:
             fulfillment_stream_broker.notify(
                 ctx.tenant.id,
                 "sale_cancelled",
+                sale_id=sale.id,
+                shipment_id=sale.shipment.id,
+            )
+        elif shipment_status_changed and sale.shipment is not None:
+            fulfillment_stream_broker.notify(
+                ctx.tenant.id,
+                "shipment_updated",
                 sale_id=sale.id,
                 shipment_id=sale.shipment.id,
             )
@@ -755,7 +855,7 @@ class SaleService:
         was_already_cancelled = sale.status == "cancelled"
         sale.deleted_at = datetime.now(timezone.utc)
         sale.status = "cancelled"
-        if sale.shipment is not None and sale.shipment.status != "shipped":
+        if sale.shipment is not None and sale.shipment.status not in _POST_SHIPPING_STATUSES:
             sale.shipment.status = "cancelled"
 
         # Al borrar una venta, eliminar definitivamente sus propios adjuntos (nunca toca fotos del catálogo)
@@ -796,16 +896,15 @@ class SaleService:
             shipment_id=shipment_id,
         )
 
-    def _restore_product_available_if_unshipped(
+    def _restore_product_available(
         self,
         *,
         ctx: AuthContext,
         sale: Sale,
+        reason: str,
         ip_address: Optional[str] = None,
     ) -> None:
         if not sale.product_id:
-            return
-        if sale.shipment is not None and sale.shipment.status == "shipped":
             return
         other_active = self.sales.get_active_by_product_id(
             ctx.tenant.id,
@@ -824,9 +923,27 @@ class SaleService:
                 entity_type="product",
                 entity_id=product.id,
                 changes=[("status", "sold", "available")],
-                details={"reason": "sale_cancelled_or_deleted", "sale_id": sale.id},
+                details={"reason": reason, "sale_id": sale.id},
                 ip_address=ip_address,
             )
+
+    def _restore_product_available_if_unshipped(
+        self,
+        *,
+        ctx: AuthContext,
+        sale: Sale,
+        ip_address: Optional[str] = None,
+    ) -> None:
+        if not sale.product_id:
+            return
+        if sale.shipment is not None and sale.shipment.status in _POST_SHIPPING_STATUSES:
+            return
+        self._restore_product_available(
+            ctx=ctx,
+            sale=sale,
+            reason="sale_cancelled_or_deleted",
+            ip_address=ip_address,
+        )
 
     # --- Private Sale Attachments (R2 / local disk) ---
 

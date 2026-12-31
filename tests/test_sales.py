@@ -643,3 +643,95 @@ def test_sale_excel_exported_toggle_and_migration(client: TestClient) -> None:
             mig.downgrade()
         cols_after = {c["name"] for c in sa.inspect(conn).get_columns("sales")}
         assert "is_exported_excel" not in cols_after
+
+
+def test_post_shipping_lifecycle_states_and_return_restore(client: TestClient) -> None:
+    owner = _register_owner(client, "lifecycle@example.com", "Tienda Ciclo")
+    hdr = _auth_header(owner["tokens"]["access_token"])
+
+    # Crear producto y venta vinculada con etiqueta
+    prod = client.post(
+        "/api/products",
+        headers=hdr,
+        json={"name": "Chaqueta Vintage", "code": "LC-001", "base_price": "35.00"},
+    ).json()
+
+    sale1 = client.post(
+        "/api/sales",
+        headers=hdr,
+        json={
+            "product_id": prod["id"],
+            "sale_price": "35.00",
+            "shipping_label_url": "https://labels.example.com/lc001.pdf",
+        },
+    )
+    assert sale1.status_code == 201, sale1.text
+    sale1_id = sale1.json()["id"]
+    assert sale1.json()["shipment_status"] == "pending_pack"
+
+    # Avanzar por estados post-envío: shipped -> delivered -> returning -> returned (restaurando producto)
+    for st in ("shipped", "delivered", "returning"):
+        res = client.patch(
+            f"/api/sales/{sale1_id}",
+            headers=hdr,
+            json={"shipment_status": st},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["shipment_status"] == st
+
+    # Marcar como devuelto y restaurar el producto a disponible
+    returned = client.patch(
+        f"/api/sales/{sale1_id}",
+        headers=hdr,
+        json={"shipment_status": "returned", "restore_product_available": True},
+    )
+    assert returned.status_code == 200, returned.text
+    assert returned.json()["shipment_status"] == "returned"
+    prod_after_return = client.get(f"/api/products/{prod['id']}", headers=hdr).json()
+    assert prod_after_return["status"] == "available"
+
+    # Filtro por grupo de devoluciones/incidencias encuentra sale1
+    filtered_ret = client.get(
+        "/api/sales?shipment_status=returning,returned,not_collected,lost",
+        headers=hdr,
+    )
+    assert filtered_ret.status_code == 200
+    assert filtered_ret.json()["total"] == 1
+    assert filtered_ret.json()["items"][0]["id"] == sale1_id
+
+    # Como fue devuelto, se puede volver a vender el mismo producto sin 409
+    sale2 = client.post(
+        "/api/sales",
+        headers=hdr,
+        json={"product_id": prod["id"], "sale_price": "32.00"},
+    )
+    assert sale2.status_code == 201, sale2.text
+    sale2_id = sale2.json()["id"]
+
+    # Marcar como extraviado (lost): el producto NO vuelve a disponible
+    lost = client.patch(
+        f"/api/sales/{sale2_id}",
+        headers=hdr,
+        json={"shipment_status": "lost", "restore_product_available": True},
+    )
+    assert lost.status_code == 200, lost.text
+    assert lost.json()["shipment_status"] == "lost"
+    prod_after_lost = client.get(f"/api/products/{prod['id']}", headers=hdr).json()
+    assert prod_after_lost["status"] == "sold"
+
+    # Marcar una venta externa como completada y filtrar por completed
+    sale3 = client.post(
+        "/api/sales",
+        headers=hdr,
+        json={"sale_price": "20.00"},
+    ).json()
+    comp = client.patch(
+        f"/api/sales/{sale3['id']}",
+        headers=hdr,
+        json={"shipment_status": "completed"},
+    )
+    assert comp.status_code == 200
+    assert comp.json()["shipment_status"] == "completed"
+    only_comp = client.get("/api/sales?shipment_status=completed", headers=hdr).json()
+    assert only_comp["total"] == 1
+    assert only_comp["items"][0]["id"] == sale3["id"]

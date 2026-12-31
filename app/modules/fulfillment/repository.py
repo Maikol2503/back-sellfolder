@@ -73,6 +73,12 @@ class ShipmentRepository:
             "pending_pack": 0,
             "packed": 0,
             "shipped": 0,
+            "delivered": 0,
+            "completed": 0,
+            "returning": 0,
+            "returned": 0,
+            "not_collected": 0,
+            "lost": 0,
             "issue": 0,
             "cancelled": 0,
         }

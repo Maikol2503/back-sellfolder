@@ -9,6 +9,7 @@ from app.core.pagination import (
     decode_keyset_cursor,
     keyset_predicate,
 )
+from app.modules.fulfillment.models import Shipment
 from app.modules.sales.models import Sale, SaleAttachment
 
 
@@ -43,11 +44,19 @@ class SaleRepository:
         *,
         exclude_sale_id: Optional[str] = None,
     ) -> Optional[Sale]:
-        stmt = select(Sale).where(
-            Sale.tenant_id == tenant_id,
-            Sale.product_id == product_id,
-            Sale.status != "cancelled",
-            Sale.deleted_at.is_(None),
+        stmt = (
+            select(Sale)
+            .outerjoin(Shipment, Shipment.sale_id == Sale.id)
+            .where(
+                Sale.tenant_id == tenant_id,
+                Sale.product_id == product_id,
+                Sale.status != "cancelled",
+                Sale.deleted_at.is_(None),
+                or_(
+                    Shipment.status.is_(None),
+                    Shipment.status.notin_(("returned", "not_collected")),
+                ),
+            )
         )
         if exclude_sale_id is not None:
             stmt = stmt.where(Sale.id != exclude_sale_id)
@@ -82,6 +91,7 @@ class SaleRepository:
         tenant_id: str,
         q: Optional[str] = None,
         status_filter: Optional[str] = None,
+        shipment_statuses: Optional[list[str]] = None,
         marketplace_id: Optional[str] = None,
         seller_user_id: Optional[str] = None,
         is_external_product: Optional[bool] = None,
@@ -98,6 +108,8 @@ class SaleRepository:
             conds.append(Sale.deleted_at.is_(None))
         if status_filter:
             conds.append(Sale.status == status_filter)
+        if shipment_statuses:
+            conds.append(Shipment.status.in_(shipment_statuses))
         if marketplace_id:
             conds.append(Sale.marketplace_id == marketplace_id)
         if seller_user_id:
@@ -122,9 +134,10 @@ class SaleRepository:
                 )
             )
 
-        total = int(
-            self.db.scalar(select(func.count(Sale.id)).where(*conds)) or 0
-        )
+        count_stmt = select(func.count(Sale.id))
+        if shipment_statuses:
+            count_stmt = count_stmt.join(Shipment, Shipment.sale_id == Sale.id)
+        total = int(self.db.scalar(count_stmt.where(*conds)) or 0)
         page_conds = list(conds)
         if cursor:
             cursor_ts, cursor_id = decode_keyset_cursor(cursor)
@@ -140,9 +153,11 @@ class SaleRepository:
                 )
             )
 
+        stmt = select(Sale)
+        if shipment_statuses:
+            stmt = stmt.join(Shipment, Shipment.sale_id == Sale.id)
         stmt = (
-            select(Sale)
-            .where(*page_conds)
+            stmt.where(*page_conds)
             .options(selectinload(Sale.attachments), selectinload(Sale.shipment))
             .order_by(Sale.sold_at.desc(), Sale.id.desc())
             .limit(limit + 1)
