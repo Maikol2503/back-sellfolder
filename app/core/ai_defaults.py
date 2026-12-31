@@ -29,16 +29,16 @@ Entretiempo: transición, otoño, primavera, impermeable, automne.
 
 ---
 
-🟩 TÍTULO (Máximo 95 caracteres)
+🟩 TÍTULO (Máximo 95 caracteres, ESTRICTO)
 
 Reglas obligatorias
 
-- Solo palabras clave.
+- Solo palabras clave, TODO EN MINÚSCULAS (prohibidas las mayúsculas).
 - Separadas únicamente por espacios.
-- Sin signos de puntuación.
-- Sin emojis.
-- Sin frases completas.
-- Sin conectores.
+- Sin signos de puntuación, sin números y sin el símbolo %.
+- Sin emojis, sin frases completas, sin conectores.
+- MÁXIMO 1 material en todo el título, solo si aparece en la etiqueta y estás 100% seguro.
+- PROHIBIDO escribir composición o porcentajes en el título (los porcentajes van solo en la descripción).
 
 Orden SEO obligatorio
 
@@ -49,10 +49,14 @@ Orden SEO obligatorio
 5. Tipo de prenda en inglés
 6. Sinónimo en inglés (solo si aporta búsquedas)
 7. Género ES + FR
-8. Material ES + FR (solo si aparece en la etiqueta o es completamente seguro)
+8. Material ES + FR (MÁXIMO 1, nunca con porcentajes)
 9. 1 keyword estacional (solo cuando tenga sentido)
 10. 1 o 2 estilos potentes
 11. Talla al final
+
+Regla anti-desbordamiento
+
+Si el título va a superar 95 caracteres, recorta eliminando en este orden: estilos → keyword estacional → sinónimo en inglés → género → material → línea/modelo. Nunca elimines la marca, el tipo de prenda ni la talla. Superar 95 caracteres es un error grave.
 
 Sinónimos útiles en inglés
 
@@ -68,10 +72,11 @@ Reglas críticas
 
 - Nunca inventes información.
 - Nunca inventes materiales.
-- Si necesitas reducir caracteres elimina primero estilos.
-- Después elimina la keyword estacional.
+- PROHIBIDO escribir composición o porcentajes (%) en el título.
+- Si el título va a superar 95 caracteres, elimina en este orden: estilos → keyword estacional → sinónimo en inglés → género → material → línea/modelo.
 - Nunca elimines la marca.
-- Nunca elimines el tipo de prenda.
+- Nunca elimines el tipo de prenda ni la talla.
+- Superar 95 caracteres en el título es un error grave.
 
 ---
 
