@@ -241,6 +241,7 @@ class ShipmentService:
 
         transitioned_packed = False
         transitioned_shipped = False
+        transitioned_issue = False
 
         if "status" in fields_set and payload.status is not None and payload.status != previous_status:
             row.status = payload.status
@@ -255,6 +256,8 @@ class ShipmentService:
                 row.shipped_by_user_id = ctx.user.id
                 row.shipped_at = now
                 transitioned_shipped = True
+            elif payload.status == "issue":
+                transitioned_issue = True
             elif payload.status in ("delivered", "completed", "returning", "returned", "not_collected", "lost"):
                 if row.packed_at is None:
                     row.packed_by_user_id = ctx.user.id
@@ -273,6 +276,8 @@ class ShipmentService:
             action = "SHIPMENT_SHIPPED"
         elif transitioned_packed:
             action = "SHIPMENT_PACKED"
+        elif transitioned_issue:
+            action = "SHIPMENT_ISSUE_REPORTED"
 
         self.audit.log(
             action=action,
@@ -294,9 +299,17 @@ class ShipmentService:
 
         # Notificar al vendedor si es distinto del empaquetador
         seller_id = row.sale.seller_user_id
-        if seller_id and seller_id != ctx.user.id and (transitioned_packed or transitioned_shipped):
+        if seller_id and seller_id != ctx.user.id and (
+            transitioned_packed or transitioned_shipped or transitioned_issue
+        ):
             notif_svc = NotificationService(self.db)
-            if transitioned_shipped:
+            if transitioned_issue:
+                notif_title = f"Incidencia en envío: {row.sale.sale_code}"
+                notif_msg = f"{ctx.user.full_name} reportó una incidencia en el pedido {row.sale.sale_code}."
+                if row.packer_notes:
+                    notif_msg += f" Motivo: {row.packer_notes}"
+                ev_type = "SHIPMENT_ISSUE"
+            elif transitioned_shipped:
                 notif_title = f"Enviado: {row.sale.sale_code}"
                 notif_msg = f"{ctx.user.full_name} marcó como enviado el pedido {row.sale.sale_code}."
                 if row.tracking_number:
