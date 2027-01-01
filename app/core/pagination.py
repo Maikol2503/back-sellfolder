@@ -100,6 +100,42 @@ def decode_ranked_keyset_cursor(cursor: str) -> tuple[int, datetime, str]:
         ) from exc
 
 
+def encode_taken_keyset_cursor(taken_at: datetime, created_at: datetime, row_id: str) -> str:
+    """Codifica un cursor opaco URL-safe para `(taken_at DESC, created_at DESC, id DESC)`."""
+    def _iso(dt: datetime) -> str:
+        normalized = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        return normalized.isoformat()
+
+    raw = f"t|{_iso(taken_at)}|{_iso(created_at)}|{row_id}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_taken_keyset_cursor(cursor: str) -> tuple[datetime, datetime, str]:
+    """Decodifica un cursor de orden `(taken_at DESC, created_at DESC, id DESC)`."""
+    try:
+        cleaned = cursor.strip()
+        padding = "=" * (-len(cleaned) % 4)
+        decoded = base64.urlsafe_b64decode(cleaned + padding).decode("utf-8")
+        parts = decoded.split("|")
+        if len(parts) != 4 or parts[0] != "t":
+            raise ValueError("invalid parts")
+        taken_at = datetime.fromisoformat(parts[1])
+        created_at = datetime.fromisoformat(parts[2])
+        row_id = parts[3]
+        if not row_id:
+            raise ValueError("empty row_id")
+        if taken_at.tzinfo is None:
+            taken_at = taken_at.replace(tzinfo=timezone.utc)
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        return taken_at, created_at, row_id
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cursor de paginación inválido.",
+        ) from exc
+
+
 def compute_next_cursor(
     rows: list,
     limit: int,

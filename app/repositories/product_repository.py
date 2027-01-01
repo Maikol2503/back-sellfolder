@@ -8,7 +8,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.pagination import (
     decode_ranked_keyset_cursor,
+    decode_taken_keyset_cursor,
     encode_ranked_keyset_cursor,
+    encode_taken_keyset_cursor,
     keyset_predicate,
 )
 
@@ -340,49 +342,106 @@ class ProductRepository:
             else_=0,
         )
 
+        # Al filtrar por apartados de una persona, se ordena por la última vez
+        # que esa persona apartó una carpeta del producto (más reciente arriba).
+        latest_taken_at_sq = None
+        if taken_by_user_id:
+            latest_taken_at_sq = (
+                select(func.max(Folder.taken_at))
+                .where(
+                    Folder.product_id == Product.id,
+                    Folder.tenant_id == tenant_id,
+                    Folder.deleted_at.is_(None),
+                    Folder.is_taken.is_(True),
+                    Folder.taken_by_user_id == taken_by_user_id,
+                )
+                .correlate(Product)
+                .scalar_subquery()
+            )
+
         page_filters = list(filters)
         if cursor:
-            cursor_rank, cursor_ts, cursor_id = decode_ranked_keyset_cursor(cursor)
             dialect = self.db.get_bind().dialect.name if self.db.get_bind() is not None else ""
-            ts_id_pred = keyset_predicate(
-                Product.created_at,
-                Product.id,
-                cursor_ts,
-                cursor_id,
-                direction="desc",
-                naive_ts=(dialect == "sqlite"),
-            )
-            page_filters.append(
-                or_(
-                    taken_rank_expr > cursor_rank,
-                    and_(taken_rank_expr == cursor_rank, ts_id_pred),
+            if taken_by_user_id:
+                cursor_taken_at, cursor_created_at, cursor_id = decode_taken_keyset_cursor(cursor)
+                ts_id_pred = keyset_predicate(
+                    Product.created_at,
+                    Product.id,
+                    cursor_created_at,
+                    cursor_id,
+                    direction="desc",
+                    naive_ts=(dialect == "sqlite"),
                 )
-            )
+                taken_ts = cursor_taken_at.replace(tzinfo=None) if dialect == "sqlite" else cursor_taken_at
+                page_filters.append(
+                    or_(
+                        latest_taken_at_sq < taken_ts,
+                        and_(latest_taken_at_sq == taken_ts, ts_id_pred),
+                    )
+                )
+            else:
+                cursor_rank, cursor_ts, cursor_id = decode_ranked_keyset_cursor(cursor)
+                ts_id_pred = keyset_predicate(
+                    Product.created_at,
+                    Product.id,
+                    cursor_ts,
+                    cursor_id,
+                    direction="desc",
+                    naive_ts=(dialect == "sqlite"),
+                )
+                page_filters.append(
+                    or_(
+                        taken_rank_expr > cursor_rank,
+                        and_(taken_rank_expr == cursor_rank, ts_id_pred),
+                    )
+                )
+
+        stat_cols = [
+            total_folders_sq.label("total_folders_count"),
+            avail_folders_sq.label("available_folders_count"),
+            loose_photos_sq.label("loose_photos_count"),
+            cover_photo_sq.label("cover_photo_id"),
+            taken_rank_expr.label("taken_rank"),
+        ]
+        latest_taken_at_idx: Optional[int] = None
+        if latest_taken_at_sq is not None:
+            stat_cols.append(latest_taken_at_sq.label("latest_taken_at"))
+            # En la fila: índice 0 = Product, luego los 6 stat_cols -> índice 6
+            latest_taken_at_idx = len(stat_cols)
 
         items_stmt = (
             select(
                 Product,
-                total_folders_sq.label("total_folders_count"),
-                avail_folders_sq.label("available_folders_count"),
-                loose_photos_sq.label("loose_photos_count"),
-                cover_photo_sq.label("cover_photo_id"),
-                taken_rank_expr.label("taken_rank"),
+                *stat_cols,
             )
             .where(*page_filters)
-            .order_by(taken_rank_expr.asc(), Product.created_at.desc(), Product.id.desc())
             .limit(limit + 1)
         )
+        if latest_taken_at_sq is not None:
+            items_stmt = items_stmt.order_by(
+                latest_taken_at_sq.desc(), Product.created_at.desc(), Product.id.desc()
+            )
+        else:
+            items_stmt = items_stmt.order_by(
+                taken_rank_expr.asc(), Product.created_at.desc(), Product.id.desc()
+            )
         if not cursor and offset > 0:
             items_stmt = items_stmt.offset(offset)
 
         raw_rows = list(self.db.execute(items_stmt).all())
         has_more = len(raw_rows) > limit
         rows = raw_rows[:limit]
-        next_cursor = (
-            encode_ranked_keyset_cursor(int(rows[-1][5] or 0), rows[-1][0].created_at, rows[-1][0].id)
-            if has_more and rows
-            else None
-        )
+        if has_more and rows:
+            if latest_taken_at_idx is not None:
+                next_cursor = encode_taken_keyset_cursor(
+                    rows[-1][latest_taken_at_idx], rows[-1][0].created_at, rows[-1][0].id
+                )
+            else:
+                next_cursor = encode_ranked_keyset_cursor(
+                    int(rows[-1][5] or 0), rows[-1][0].created_at, rows[-1][0].id
+                )
+        else:
+            next_cursor = None
         product_ids = [row[0].id for row in rows]
         taken_names_by_product: dict[str, list[str]] = {}
         if product_ids:
