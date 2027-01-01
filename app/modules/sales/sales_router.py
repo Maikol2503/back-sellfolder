@@ -42,7 +42,7 @@ def list_sales(
     status_filter: Optional[SaleStatus] = Query(default=None, alias="status"),
     shipment_status: Optional[str] = Query(default=None, max_length=200),
     marketplace_id: Optional[str] = Query(default=None),
-    seller_user_id: Optional[str] = Query(default=None),
+    seller_user_id: Optional[str] = Query(default=None, description="Filtrar ventas por vendedor ('me' o user_id)"),
     is_external_product: Optional[bool] = Query(default=None),
     is_exported_excel: Optional[bool] = Query(default=None),
     date_from: Optional[datetime] = Query(default=None),
@@ -57,13 +57,14 @@ def list_sales(
     db: Session = Depends(get_db),
 ) -> SaleListResponse:
     """Lista las ventas del espacio con filtros por texto, estado, canal, vendedor y fechas."""
+    resolved_seller_user_id = ctx.user.id if seller_user_id == "me" else seller_user_id
     return SaleService(db).list_sales(
         ctx=ctx,
         q=q,
         status_filter=status_filter,
         shipment_status=shipment_status,
         marketplace_id=marketplace_id,
-        seller_user_id=seller_user_id,
+        seller_user_id=resolved_seller_user_id,
         is_external_product=is_external_product,
         is_exported_excel=is_exported_excel,
         date_from=date_from,

@@ -839,3 +839,34 @@ def test_bundle_sales_split_and_individual_pricing_and_migration(client: TestCli
         with Operations.context(ctx_op):
             mig.downgrade()
         assert "sale_items" not in sa.inspect(conn).get_table_names()
+
+
+def test_sales_seller_filter_me(client: TestClient) -> None:
+    owner = _register_owner(client, "seller_filter_owner@example.com", "Tienda Filtro Vendedor")
+    owner_hdr = _auth_header(owner["tokens"]["access_token"])
+
+    member, member_hdr = _invite_and_accept(
+        client, owner_hdr, "seller_filter_ana@example.com", "Ana", ["sales:view", "sales:create"]
+    )
+
+    s1 = client.post("/api/sales", headers=owner_hdr, json={"sale_price": "10.00"})
+    assert s1.status_code == 201, s1.text
+    s2 = client.post("/api/sales", headers=member_hdr, json={"sale_price": "20.00"})
+    assert s2.status_code == 201, s2.text
+
+    # 'me' resuelve al usuario autenticado: cada uno ve solo sus ventas
+    mine_owner = client.get("/api/sales?seller_user_id=me", headers=owner_hdr).json()
+    owner_ids = {i["id"] for i in mine_owner["items"]}
+    assert s1.json()["id"] in owner_ids
+    assert s2.json()["id"] not in owner_ids
+
+    mine_ana = client.get("/api/sales?seller_user_id=me", headers=member_hdr).json()
+    ana_ids = {i["id"] for i in mine_ana["items"]}
+    assert s2.json()["id"] in ana_ids
+    assert s1.json()["id"] not in ana_ids
+
+    # Por user_id explícito también funciona
+    by_member_id = client.get(
+        f"/api/sales?seller_user_id={member['user']['id']}", headers=owner_hdr
+    ).json()
+    assert {i["id"] for i in by_member_id["items"]} == {s2.json()["id"]}
