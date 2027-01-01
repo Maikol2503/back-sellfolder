@@ -147,7 +147,8 @@ def test_fast_collage_draft_only_until_save_and_strict_single_attempt(
     assert len(inline_images) == 2  # 6 fotos agrupadas en 2 collages (4 + 2) sin aplastar resolución
 
     body = gen_res.json()
-    assert body["title"].startswith("Nike Sportswear Sudadera Sweatshirt Hoodie")
+    assert body["title"].startswith("Nike sportswear sudadera sweatshirt hoodie")
+    assert len(body["title"]) <= 95  # red de seguridad: recorte y minúsculas aplicados
     assert "🔵 Sudadera de corte oversize" in body["description"]
     assert body["brand"] == "Nike"
     assert body["size"] == "L"

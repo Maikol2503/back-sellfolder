@@ -322,9 +322,22 @@ def parse_ai_listing_output(raw_text: str) -> tuple[str, str, Optional[str], Opt
         flags=re.IGNORECASE,
     ).strip()
 
-    if len(title_line) > 180:
-        cut = title_line[:180].rsplit(" ", 1)[0]
-        title_line = (cut or title_line[:180]).strip()
+    # Red de seguridad: máximo 95 caracteres, solo la primera letra en mayúscula
+    # y sin palabras repetidas (corrige desvíos del modelo aunque falle el prompt).
+    words = title_line.split()
+    seen: set[str] = set()
+    deduped_words: list[str] = []
+    for word in words:
+        key = word.lower()
+        if key not in seen:
+            seen.add(key)
+            deduped_words.append(word)
+    title_line = " ".join(deduped_words).lower()
+    if title_line:
+        title_line = title_line[0].upper() + title_line[1:]
+    if len(title_line) > 95:
+        cut = title_line[:95].rsplit(" ", 1)[0]
+        title_line = (cut or title_line[:95]).strip()
 
     description = raw_desc[:5000].strip()
 
@@ -402,7 +415,7 @@ class AIService:
                 detail="La IA no está configurada todavía en el servidor (falta GEMINI_API_KEY).",
             )
 
-        model_name = (settings.GEMINI_MODEL or "gemini-2.5-flash").strip()
+        model_name = (settings.GEMINI_MODEL or "gemini-flash-latest").strip()
         if model_name.startswith("models/"):
             model_name = model_name[len("models/") :]
 
@@ -412,10 +425,12 @@ class AIService:
             "temperature": 0.1,
             "maxOutputTokens": 8000,
         }
-        # Razonamiento ligero en Gemini 2.5 (thinkingBudget) y mínimo en Gemini 3+ (thinkingLevel)
+        # Razonamiento ligero solo en modelos que lo aceptan:
+        # Gemini 2.5 usa thinkingBudget y flash-lite acepta thinkingLevel MINIMAL.
+        # flash-latest (3.8) RECHAZA thinkingLevel MINIMAL, así que va sin thinkingConfig.
         if "gemini-2.5" in model_name:
             gen_config["thinkingConfig"] = {"thinkingBudget": 512}
-        elif any(tag in model_name for tag in ("gemini-3", "flash-latest", "flash-lite-latest")):
+        elif "flash-lite" in model_name:
             gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
         payload: dict[str, Any] = {
