@@ -425,13 +425,15 @@ class AIService:
             "temperature": 0.1,
             "maxOutputTokens": 8000,
         }
-        # Razonamiento ligero solo en modelos que lo aceptan:
-        # Gemini 2.5 usa thinkingBudget y flash-lite acepta thinkingLevel MINIMAL.
-        # flash-latest (3.8) RECHAZA thinkingLevel MINIMAL, así que va sin thinkingConfig.
+        # Razonamiento ligero solo en niveles aceptados por cada familia:
+        # Gemini 2.5 usa thinkingBudget, flash-lite acepta MINIMAL y flash-latest (3.8) acepta LOW.
+        # LOW en 3.8-flash: ~3x más rápido, sin tokens de pensamiento y misma calidad.
         if "gemini-2.5" in model_name:
             gen_config["thinkingConfig"] = {"thinkingBudget": 512}
         elif "flash-lite" in model_name:
             gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        elif "flash-latest" in model_name:
+            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
 
         payload: dict[str, Any] = {
             "system_instruction": {
