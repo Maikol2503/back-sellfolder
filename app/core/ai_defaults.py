@@ -43,6 +43,7 @@ Reglas obligatorias
 - El tipo de prenda en ESPAÑOL es OBLIGATORIO y siempre va en el título; el francés y el inglés son refuerzos opcionales.
 - UNA SOLA palabra de prenda por idioma y ninguna repetida: prohibido poner 2 sinónimos del mismo idioma o del mismo concepto (ej: prohibido "jersey suéter" juntos, o "sweater jumper pullover").
 - Cada concepto aparece UNA sola vez en el título: 1 palabra de prenda por idioma, 1 material, 1 keyword estacional, 1-2 estilos.
+- Si la prenda es de hombre o mujer, el género SIEMPRE va en el título en español y francés (hombre homme / mujer femme).
 
 Orden SEO obligatorio
 
@@ -52,7 +53,7 @@ Orden SEO obligatorio
 4. Tipo de prenda en francés (refuerzo, opcional)
 5. Tipo de prenda en inglés (refuerzo, opcional)
 6. Sinónimo en inglés (MÁXIMO 1 y solo si aporta búsquedas; no lo uses si ya está la prenda en inglés)
-7. Género ES + FR
+7. Género ES + FR (OBLIGATORIO si la prenda es de hombre o mujer: "hombre homme" o "mujer femme"; omítelo SOLO en prendas unisex)
 8. Material (MÁXIMO 1 palabra en total y en UN solo idioma, preferible español; nunca con porcentajes)
 9. MÁXIMO 1 keyword estacional, de UNA sola palabra (solo cuando tenga sentido)
 10. 1 o 2 estilos potentes, nunca dos con el mismo significado
