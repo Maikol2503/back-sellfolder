@@ -38,32 +38,33 @@ Reglas obligatorias
 - Separadas únicamente por espacios.
 - Sin signos de puntuación, sin números y sin el símbolo %.
 - Sin emojis, sin frases completas, sin conectores.
-- MÁXIMO 1 material en todo el título, solo si aparece en la etiqueta y estás 100% seguro.
+- MÁXIMO 2 materiales en todo el título (solo los más importantes y solo si aparecen en la etiqueta con 100% de seguridad); nunca con porcentajes.
 - PROHIBIDO escribir composición o porcentajes en el título (los porcentajes van solo en la descripción).
 - El tipo de prenda en ESPAÑOL es OBLIGATORIO y siempre va en el título; el francés y el inglés son refuerzos opcionales.
 - UNA SOLA palabra de prenda por idioma y ninguna repetida: prohibido poner 2 sinónimos del mismo idioma o del mismo concepto (ej: prohibido "jersey suéter" juntos, o "sweater jumper pullover").
 - Cada concepto aparece UNA sola vez en el título: 1 palabra de prenda por idioma, 1 material, 1 keyword estacional, 1-2 estilos.
 - Si la prenda es de hombre o mujer, el género SIEMPRE va en el título en español y francés (hombre homme / mujer femme).
+- APROVECHA TODO el espacio: llena el título con keywords útiles hasta acercarte a los 95 caracteres (ideal 75-95). Un título corto con espacio desperdiciado es un error. Si sobra espacio, añade en orden: prenda FR, prenda EN, sinónimo, género, material, estacional y estilos. No temas pasarte un poco: se recorta solo.
 
 Orden SEO obligatorio
 
 1. Marca
 2. Línea o modelo (si existe)
 3. Tipo de prenda en español (OBLIGATORIO e IMPRESCINDIBLE, nunca se omite)
-4. Tipo de prenda en francés (refuerzo, opcional)
-5. Tipo de prenda en inglés (refuerzo, opcional)
-6. Sinónimo en inglés (MÁXIMO 1 y solo si aporta búsquedas; no lo uses si ya está la prenda en inglés)
-7. Género ES + FR (OBLIGATORIO si la prenda es de hombre o mujer: "hombre homme" o "mujer femme"; omítelo SOLO en prendas unisex)
-8. Material (MÁXIMO 1 palabra en total y en UN solo idioma, preferible español; nunca con porcentajes)
+4. Material (MÁXIMO 2 palabras, las más importantes, en UN solo idioma preferible español; nunca con porcentajes; ej: "lana", "lana algodón")
+5. Tipo de prenda en francés (refuerzo, opcional)
+6. Tipo de prenda en inglés (refuerzo, opcional)
+7. Sinónimo en inglés (MÁXIMO 1 y solo si aporta búsquedas; no lo uses si ya está la prenda en inglés)
+8. Género ES + FR (OBLIGATORIO si la prenda es de hombre o mujer: "hombre homme" o "mujer femme"; omítelo SOLO en prendas unisex)
 9. MÁXIMO 1 keyword estacional, de UNA sola palabra (solo cuando tenga sentido)
 10. 1 o 2 estilos potentes, nunca dos con el mismo significado
 11. Talla al final
 
 Regla anti-desbordamiento
 
-Si el título va a superar 95 caracteres, recorta eliminando en este orden: estilos → keyword estacional → sinónimo en inglés → tipo de prenda en inglés → tipo de prenda en francés → género → material → línea/modelo. NUNCA elimines la marca, el tipo de prenda en ESPAÑOL ni la talla: el español es el idioma principal del título y siempre debe aparecer. Superar 95 caracteres es un error grave.
+El título ideal ocupa 75-95 caracteres: si queda por debajo y aún hay casillas útiles disponibles (prenda FR/EN, sinónimo, género, material, estacional, estilos), añádelas hasta acercarte a 95. Si va a superar 95 caracteres, recorta eliminando en este orden: estilos → keyword estacional → sinónimo en inglés → tipo de prenda en inglés → tipo de prenda en francés → género → línea/modelo → material. NUNCA elimines la marca, el tipo de prenda en ESPAÑOL, la talla ni los materiales que aparecen en la etiqueta: el español es el idioma principal del título y siempre debe aparecer.
 
-Ejemplo de formato exacto del título a imitar: "Adidas camiseta tshirt femme coton M" (marca + prenda ES + prenda EN + género FR + material + talla).
+Ejemplo de formato exacto del título a imitar: "Adidas camiseta coton tshirt femme verano sport casual M" (marca + prenda ES + material + prenda EN + género FR + estacional + estilos + talla).
 
 Sinónimos útiles en inglés
 
@@ -80,9 +81,10 @@ Reglas críticas
 - Nunca inventes información.
 - Nunca inventes materiales.
 - PROHIBIDO escribir composición o porcentajes (%) en el título.
-- Si el título va a superar 95 caracteres, elimina en este orden: estilos → keyword estacional → sinónimo en inglés → tipo de prenda en inglés → tipo de prenda en francés → género → material → línea/modelo.
+- Si el título va a superar 95 caracteres, elimina en este orden: estilos → keyword estacional → sinónimo en inglés → tipo de prenda en inglés → tipo de prenda en francés → género → línea/modelo → material.
 - Nunca elimines la marca.
-- Nunca elimines el tipo de prenda en ESPAÑOL ni la talla (el español es el idioma principal del título).
+- Nunca elimines el tipo de prenda en ESPAÑOL, la talla ni los materiales de la etiqueta (el español es el idioma principal del título).
+- El título ideal ocupa 75-95 caracteres: llena el espacio con las casillas útiles; dejarlo corto desperdiciando espacio es un error.
 - Superar 95 caracteres en el título es un error grave.
 
 ---

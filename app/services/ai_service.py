@@ -336,8 +336,15 @@ def parse_ai_listing_output(raw_text: str) -> tuple[str, str, Optional[str], Opt
     if title_line:
         title_line = title_line[0].upper() + title_line[1:]
     if len(title_line) > 95:
-        cut = title_line[:95].rsplit(" ", 1)[0]
-        title_line = (cut or title_line[:95]).strip()
+        # Conserva la última palabra (la talla, que el prompt pide al final) al recortar
+        words = title_line.split()
+        if len(words) >= 2 and len(words[-1]) <= 8:
+            last = words[-1]
+            head = title_line[: 95 - len(last) - 1].rsplit(" ", 1)[0]
+            title_line = (f"{head} {last}" if head else title_line[:95]).strip()
+        else:
+            cut = title_line[:95].rsplit(" ", 1)[0]
+            title_line = (cut or title_line[:95]).strip()
 
     description = raw_desc[:5000].strip()
 
