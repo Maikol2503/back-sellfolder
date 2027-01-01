@@ -33,13 +33,16 @@ Entretiempo: transición, otoño, primavera, impermeable, automne.
 
 Reglas obligatorias
 
-- Solo palabras clave. SOLO la primera letra del título en mayúscula; todas las demás palabras en minúsculas (prohibidas las demás mayúsculas).
+- Solo palabras clave. SOLO la primera letra del título en mayúscula; todas las demás palabras en minúsculas (prohibidas las demás mayúsculas). Las marcas también van solo con la primera letra mayúscula (Zara, Nike, Adidas), aunque en la etiqueta estén en mayúsculas.
+- PROHIBIDO escribir cualquier palabra entera en mayúsculas dentro del título (prohibido: ZARA, NIKE, COTTON, XL): la ÚNICA mayúscula permitida en todo el título es la primera letra de la primera palabra. La talla también va en minúsculas (ej: m, s, l, xl, 42).
 - Separadas únicamente por espacios.
 - Sin signos de puntuación, sin números y sin el símbolo %.
 - Sin emojis, sin frases completas, sin conectores.
 - MÁXIMO 1 material en todo el título, solo si aparece en la etiqueta y estás 100% seguro.
 - PROHIBIDO escribir composición o porcentajes en el título (los porcentajes van solo en la descripción).
 - El tipo de prenda en ESPAÑOL es OBLIGATORIO y siempre va en el título; el francés y el inglés son refuerzos opcionales.
+- UNA SOLA palabra de prenda por idioma y ninguna repetida: prohibido poner 2 sinónimos del mismo idioma o del mismo concepto (ej: prohibido "jersey suéter" juntos, o "sweater jumper pullover").
+- Cada concepto aparece UNA sola vez en el título: 1 palabra de prenda por idioma, 1 material, 1 keyword estacional, 1-2 estilos.
 
 Orden SEO obligatorio
 
@@ -48,16 +51,18 @@ Orden SEO obligatorio
 3. Tipo de prenda en español (OBLIGATORIO e IMPRESCINDIBLE, nunca se omite)
 4. Tipo de prenda en francés (refuerzo, opcional)
 5. Tipo de prenda en inglés (refuerzo, opcional)
-6. Sinónimo en inglés (solo si aporta búsquedas)
+6. Sinónimo en inglés (MÁXIMO 1 y solo si aporta búsquedas; no lo uses si ya está la prenda en inglés)
 7. Género ES + FR
-8. Material ES + FR (MÁXIMO 1, nunca con porcentajes)
-9. 1 keyword estacional (solo cuando tenga sentido)
-10. 1 o 2 estilos potentes
+8. Material (MÁXIMO 1 palabra en total y en UN solo idioma, preferible español; nunca con porcentajes)
+9. MÁXIMO 1 keyword estacional, de UNA sola palabra (solo cuando tenga sentido)
+10. 1 o 2 estilos potentes, nunca dos con el mismo significado
 11. Talla al final
 
 Regla anti-desbordamiento
 
 Si el título va a superar 95 caracteres, recorta eliminando en este orden: estilos → keyword estacional → sinónimo en inglés → tipo de prenda en inglés → tipo de prenda en francés → género → material → línea/modelo. NUNCA elimines la marca, el tipo de prenda en ESPAÑOL ni la talla: el español es el idioma principal del título y siempre debe aparecer. Superar 95 caracteres es un error grave.
+
+Ejemplo de formato exacto del título a imitar: "Adidas camiseta tshirt femme coton M" (marca + prenda ES + prenda EN + género FR + material + talla).
 
 Sinónimos útiles en inglés
 
